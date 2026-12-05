@@ -1,0 +1,7 @@
+/target
+# Levels hold Ubisoft's geometry: never commit them.
+*.glb
+*.gltf
+*.forge
+/levels/
+/out/

@@ -1,0 +1,342 @@
+//! One map as a level: `<out>/<Map>.glb` and `<out>/<Map>.json`.
+//!
+//! The .glb is ordinary glTF (Y up): the replays' `(x, y, z)` is written as `(x, z, -y)`, a rotation, so
+//! nothing is mirrored. Nodes are named for what they are:
+//!
+//! - `ground` (faces pointing up: floors, stairs, roofs) and `structure` (walls and everything else);
+//! - `plate` for the wide untextured ground plates that run under the buildings;
+//! - `breakable:wall`, `breakable:floor` (hatches and breakable floors) and `breakable:object` (barricades,
+//!   glass, furniture...), each with the entity's id in `extras.entity`: the level-object id the replays use.
+//!
+//! The .json lists every breakable object with its bounds in the replays' frame: the facts the 2D floor
+//! plans can be checked against without shipping any geometry.
+
+use crate::glb::Writer;
+use crate::index::{self, Library};
+use crate::level::{self, Mat4, Placed};
+use anyhow::Result;
+use serde_json::json;
+use std::collections::HashMap;
+use std::path::Path;
+
+pub const PROP_TRIANGLES: usize = 1500;
+pub const PROP_SIZE: f32 = 15.0;
+pub const PROP_BUDGET: usize = 600;
+pub const VOLUME: f64 = 20.0;
+pub const GROUND: f32 = 0.7;
+pub const REACH: f64 = 600.0;
+/// glTF (Y up) from the replays' frame: (x, y, z) -> (x, z, -y).
+const C: Mat4 = [[1., 0., 0., 0.], [0., 0., 1., 0.], [0., -1., 0., 0.], [0., 0., 0., 1.]];
+
+/// Archive key -> the map's name as the replays give it.
+pub fn map_name(key: &str) -> String {
+    let n = match key {
+        "pvp01_house" => "House",
+        "pvp02_oregon" => "Oregon",
+        "pvp04_clubhouse" => "Clubhouse",
+        "pvp05_plane" => "Presidential Plane",
+        "pvp06_yacht" => "Yacht",
+        "pvp07_consulate" => "Consulate",
+        "pvp08_bank" => "Bank",
+        "pvp09_kanal" => "Kanal",
+        "pvp10_chalet" => "Chalet",
+        "pvp11_university" => "Bartlett University",
+        "pvp12_russiancafe" => "Kafe Dostoyevsky",
+        "pvp13_border" => "Border",
+        "pvp14_favela" => "Favela",
+        "pvp15_temple" => "Skyscraper",
+        "pvp16_ibiza" => "Coastline",
+        "pvp17_themepark" => "Theme Park",
+        "pvp19_tower" => "Tower",
+        "pvp20_italy" => "Villa",
+        "pvp22_morocco" => "Fortress",
+        "pvp23_australia" => "Outback",
+        "pvp24_countryclub" => "Emerald Plains",
+        "pvp25_nighthaven" => "Nighthaven Labs",
+        "pvp26_viperstrike" => "Lair",
+        "pvp27_stadiumalpha" => "Stadium Alpha",
+        "pvp28_stadiumbeta" => "Stadium Bravo",
+        "pvp29_privatecasino" => "Calypso Casino",
+        _ => key,
+    };
+    n.to_string()
+}
+
+pub fn file_stem(name: &str) -> String {
+    name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>().trim_matches('-').to_string()
+}
+
+fn mul(a: &Mat4, b: &Mat4) -> Mat4 {
+    let mut m = [[0.0; 4]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            m[r][c] = (0..4).map(|k| a[r][k] * b[k][c]).sum();
+        }
+    }
+    m
+}
+
+fn transpose(a: &Mat4) -> Mat4 {
+    let mut m = [[0.0; 4]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            m[r][c] = a[c][r];
+        }
+    }
+    m
+}
+
+fn shape_of(lo: [f64; 3], hi: [f64; 3]) -> &'static str {
+    let e = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+    let (across, thin, high) = (e[0].max(e[1]), e[0].min(e[1]), e[2]);
+    if across >= 1.5 && thin <= 0.5 && high >= 2.0 {
+        "wall"
+    } else if high <= 0.5 && thin >= 0.8 {
+        "floor"
+    } else {
+        "object"
+    }
+}
+
+/// Vertex clustering on a grid grown until the mesh has at most an eighth of its triangles (never under
+/// PROP_BUDGET). Only detailed props come here; floors, walls and breakables keep their exact geometry.
+fn simplify(pos: &[[f32; 3]], tris: &[[u32; 3]]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let budget = PROP_BUDGET.max(tris.len() / 8);
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for p in pos {
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    let diag = ((0..3).map(|k| (hi[k] - lo[k]).powi(2)).sum::<f32>()).sqrt();
+    let mut best = (pos.to_vec(), tris.to_vec());
+    let mut cell = diag / 256.0;
+    while cell > 0.0 && cell < diag / 6.0 {
+        let mut cells: HashMap<[i64; 3], usize> = HashMap::new();
+        let mut sums: Vec<([f32; 3], f32)> = Vec::new();
+        let inv: Vec<usize> = pos
+            .iter()
+            .map(|p| {
+                let q = [0, 1, 2].map(|k| ((p[k] - lo[k]) / cell).floor() as i64);
+                let i = *cells.entry(q).or_insert_with(|| {
+                    sums.push(([0.0; 3], 0.0));
+                    sums.len() - 1
+                });
+                for k in 0..3 {
+                    sums[i].0[k] += p[k];
+                }
+                sums[i].1 += 1.0;
+                i
+            })
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut t: Vec<[u32; 3]> = Vec::new();
+        for tri in tris {
+            let a = [inv[tri[0] as usize], inv[tri[1] as usize], inv[tri[2] as usize]];
+            if a[0] == a[1] || a[1] == a[2] || a[0] == a[2] {
+                continue;
+            }
+            let mut k = a;
+            k.sort();
+            if seen.insert(k) {
+                t.push(a.map(|x| x as u32));
+            }
+        }
+        if t.is_empty() {
+            break;
+        }
+        let mut remap = vec![u32::MAX; sums.len()];
+        let mut p2 = Vec::new();
+        for tri in t.iter_mut() {
+            for v in tri.iter_mut() {
+                let old = *v as usize;
+                if remap[old] == u32::MAX {
+                    remap[old] = p2.len() as u32;
+                    let (s, n) = sums[old];
+                    p2.push([s[0] / n, s[1] / n, s[2] / n]);
+                }
+                *v = remap[old];
+            }
+        }
+        let fits = t.len() <= budget;
+        best = (p2, t);
+        if fits {
+            break;
+        }
+        cell *= 1.4;
+    }
+    best
+}
+
+struct Variant {
+    ground: Option<usize>,
+    structure: Option<usize>,
+    counts: (usize, usize),
+}
+
+pub fn build(lib: &Library, key: &str, out: &Path, simplify_props: bool) -> Result<serde_json::Value> {
+    let t0 = std::time::Instant::now();
+    let name = map_name(key);
+    let world = lib.maps.get(key).and_then(|m| m.world);
+    let placed: Vec<Placed> = level::placements(lib, key);
+    let mut ids: Vec<u64> = placed.iter().map(|p| p.mesh).collect();
+    ids.sort();
+    ids.dedup();
+    let bodies = lib.read_meshes(&ids);
+    let mut meshes: HashMap<u64, (Vec<[f32; 3]>, Vec<[u32; 3]>, [f32; 3], [f32; 3])> = HashMap::new();
+    for (id, b) in &bodies {
+        if let Ok((pos, tris)) = level::decode_mesh(b) {
+            if tris.is_empty() {
+                continue;
+            }
+            let mut lo = [f32::INFINITY; 3];
+            let mut hi = [f32::NEG_INFINITY; 3];
+            for p in &pos {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+            }
+            meshes.insert(*id, (pos, tris, lo, hi));
+        }
+    }
+    drop(bodies);
+
+    // the map's middle: the median of where its pieces are placed
+    let mut xs: Vec<f64> = placed.iter().map(|p| p.matrix[3][0]).collect();
+    let mut ys: Vec<f64> = placed.iter().map(|p| p.matrix[3][1]).collect();
+    xs.sort_by(f64::total_cmp);
+    ys.sort_by(f64::total_cmp);
+    let centre = [xs.get(xs.len() / 2).copied().unwrap_or(0.0), ys.get(ys.len() / 2).copied().unwrap_or(0.0)];
+
+    let mats = lib.ids_of(&[index::MATERIAL]);
+    let textures = lib.ids_of(&[index::TEXTURE]);
+    let mut plain = HashMap::new();
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+
+    // pass 1: what each placement is, and every breakable's bounds
+    struct Item<'a> {
+        p: &'a Placed,
+        plate: bool,
+        up: [f32; 3],
+        light: bool,
+    }
+    let mut items = Vec::new();
+    let mut breakables: HashMap<u64, ([f64; 3], [f64; 3], usize, u64)> = HashMap::new();
+    for p in &placed {
+        let Some((_, tris, lo, hi)) = meshes.get(&p.mesh) else {
+            *counts.entry("skipped_broken").or_default() += 1;
+            continue;
+        };
+        let mut wlo = [f64::INFINITY; 3];
+        let mut whi = [f64::NEG_INFINITY; 3];
+        for &x in &[lo[0], hi[0]] {
+            for &y in &[lo[1], hi[1]] {
+                for &z in &[lo[2], hi[2]] {
+                    let v = [x as f64, y as f64, z as f64, 1.0];
+                    for c in 0..3 {
+                        let w: f64 = (0..4).map(|k| v[k] * p.matrix[k][c]).sum();
+                        wlo[c] = wlo[c].min(w);
+                        whi[c] = whi[c].max(w);
+                    }
+                }
+            }
+        }
+        let far = (0..2).any(|k| (wlo[k] - centre[k]).abs() > REACH || (whi[k] - centre[k]).abs() > REACH)
+            || (0..3).any(|k| whi[k] - wlo[k] > 2.0 * REACH);
+        if far {
+            *counts.entry("skipped_far").or_default() += 1;
+            continue;
+        }
+        let plate = !p.group && (whi[0] - wlo[0]).max(whi[1] - wlo[1]) >= VOLUME && level::untextured(lib, p.via, &mats, &textures, &mut plain);
+        let up = {
+            let u = [p.matrix[0][2], p.matrix[1][2], p.matrix[2][2]];
+            let n = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt().max(1e-12);
+            [(u[0] / n) as f32, (u[1] / n) as f32, (u[2] / n) as f32]
+        };
+        let diag = ((0..3).map(|k| (hi[k] - lo[k]).powi(2)).sum::<f32>()).sqrt();
+        let light = simplify_props && !p.group && tris.len() > PROP_TRIANGLES && diag < PROP_SIZE;
+        if p.group {
+            let b = breakables.entry(p.entity).or_insert((wlo, whi, 0, p.via));
+            for k in 0..3 {
+                b.0[k] = b.0[k].min(wlo[k]);
+                b.1[k] = b.1[k].max(whi[k]);
+            }
+            b.2 += 1;
+        }
+        items.push(Item { p, plate, up, light });
+    }
+
+    // pass 2: the level
+    let mut w = Writer::default();
+    let mut variants: HashMap<(u64, [i32; 3], bool), Variant> = HashMap::new();
+    let (mut ground_tris, mut structure_tris) = (0usize, 0usize);
+    for it in &items {
+        let p = it.p;
+        let (pos, tris, _, _) = &meshes[&p.mesh];
+        let vkey = (p.mesh, it.up.map(|v| (v * 1000.0).round() as i32), it.light);
+        let v = variants.entry(vkey).or_insert_with(|| {
+            let (pos, tris) = if it.light { simplify(pos, tris) } else { (pos.clone(), tris.clone()) };
+            let (mut g, mut s) = (Vec::new(), Vec::new());
+            for t in &tris {
+                let [a, b, c] = t.map(|i| pos[i as usize]);
+                let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                let n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+                let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                let upness = if len > 0.0 { (n[0] * it.up[0] + n[1] * it.up[1] + n[2] * it.up[2]) / len } else { 0.0 };
+                if upness >= GROUND { g.push(*t) } else { s.push(*t) }
+            }
+            let acc = w.positions(&pos);
+            let label = format!("{:x}", p.mesh);
+            Variant {
+                ground: (!g.is_empty()).then(|| w.mesh(&format!("{label} ground"), acc, &g)),
+                structure: (!s.is_empty()).then(|| w.mesh(&format!("{label} structure"), acc, &s)),
+                counts: (g.len(), s.len()),
+            }
+        });
+        let node = mul(&C, &transpose(&p.matrix));
+        let (kind, extras) = if p.group {
+            let b = &breakables[&p.entity];
+            (format!("breakable:{}", shape_of(b.0, b.1)), Some(json!({"entity": p.entity.to_string(), "mesh": format!("{:x}", p.mesh)})))
+        } else if it.plate {
+            ("plate".to_string(), Some(json!({"entity": p.entity.to_string()})))
+        } else {
+            (String::new(), None)
+        };
+        if let Some(g) = v.ground {
+            let n = if kind.is_empty() { "ground".to_string() } else { format!("{kind} ground") };
+            w.node(&n, g, &node, extras.clone());
+            ground_tris += v.counts.0;
+        }
+        if let Some(s) = v.structure {
+            let n = if kind.is_empty() { "structure".to_string() } else { format!("{kind} structure") };
+            w.node(&n, s, &node, extras.clone());
+            structure_tris += v.counts.1;
+        }
+    }
+    let stem = file_stem(&name);
+    std::fs::create_dir_all(out)?;
+    let bytes = w.write(&out.join(format!("{stem}.glb")), json!({"r6maps": {"map": name, "worldId": world.map(|x| x.to_string()), "archive": key}}))?;
+    let mut list: Vec<_> = breakables
+        .iter()
+        .map(|(e, (lo, hi, n, via))| {
+            json!({"entity": e.to_string(), "group": format!("{via:x}"), "shape": shape_of(*lo, *hi), "pieces": n,
+                   "min": lo.map(|v| (v * 1000.0).round() / 1000.0), "max": hi.map(|v| (v * 1000.0).round() / 1000.0)})
+        })
+        .collect();
+    list.sort_by_key(|b| b["entity"].as_str().unwrap_or("").parse::<u64>().unwrap_or(0));
+    let info = json!({
+        "map": name, "archive": key, "worldId": world.map(|x| x.to_string()),
+        "frame": "replay frame (metres, z up); the .glb is glTF Y-up: (x, y, z) written as (x, z, -y)",
+        "converter": {"name": "r6-maps", "version": env!("CARGO_PKG_VERSION")},
+        "placements": items.len(), "uniqueMeshes": variants.len(), "groundTriangles": ground_tris, "structureTriangles": structure_tris,
+        "skippedFar": counts.get("skipped_far").copied().unwrap_or(0), "skippedBroken": counts.get("skipped_broken").copied().unwrap_or(0),
+        "bytes": bytes, "seconds": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+        "breakables": list,
+    });
+    std::fs::write(out.join(format!("{stem}.json")), serde_json::to_string_pretty(&info)?)?;
+    Ok(info)
+}

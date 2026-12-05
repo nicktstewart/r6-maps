@@ -1,0 +1,18 @@
+[package]
+name = "r6-maps"
+version = "0.1.0"
+description = "Build Rainbow Six Siege map levels from your own installation, for the r6replay desktop app"
+license = "MIT"
+publish = false
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+memmap2 = "0.9.12"
+oozextract = "0.5.7"
+rayon = "1.12.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+[target."cfg(windows)".dependencies]
+winreg = "0.56.0"

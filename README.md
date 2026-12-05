@@ -1,0 +1,94 @@
+# r6-maps
+
+r6-maps builds Rainbow Six Siege map levels from **your own installation**, for the 3D view of the r6replay
+desktop app and of the [r6-dissect](https://github.com/nicktstewart/r6-dissect) viewer.
+
+- It reads the game's `.forge` archives read-only and writes a `.glb` (the level) and a `.json` (the
+  breakable walls, hatches and objects, with their bounds) per map.
+- It finds the game installed through Ubisoft Connect or Steam.
+- It needs no Oodle DLL and writes no unpacked cache: about 20 s to index the install, then about 5 s per map.
+
+**The levels you build are Ubisoft's geometry. Keep them on your machine. Do not share, publish or
+redistribute them.** This repository and its releases contain no game data. See [NOTICE.md](NOTICE.md).
+
+## Use
+
+```powershell
+cargo build --release
+```
+
+```powershell
+.\target\release\r6-maps.exe installs
+```
+
+```powershell
+.\target\release\r6-maps.exe list
+```
+
+```powershell
+.\target\release\r6-maps.exe build Border Clubhouse --out "$env:LOCALAPPDATA\r6replay\levels"
+```
+
+| Command                                                   | What it does                                                    |
+| --------------------------------------------------------- | --------------------------------------------------------------- |
+| `installs`                                                | The installations found (Ubisoft Connect, Steam).               |
+| `list [--game <folder>]`                                  | The maps in an installation.                                    |
+| `build <Map>... \| --all [--game <folder>] --out <folder>` | Build levels. `--full` keeps dense props at full detail.        |
+| `probe <file.forge>`                                      | Resource types in one archive (for a new game build, see below). |
+| `survey [--game <folder>]`                                | Which types name meshes, and which name those.                   |
+
+A map is named by its display name (`Border`, `"Calypso Casino"`) or its archive key (`pvp13_border`).
+
+## Output
+
+`<Map>.glb` is ordinary Y-up glTF. It holds one node per placed mesh, with these names:
+
+| Node name                                | Part                                                  |
+| ---------------------------------------- | ----------------------------------------------------- |
+| `ground`, `structure`                    | Faces split by their normal: walkable or not.         |
+| `plate ground`, `plate structure`        | The wide, untextured ground plates.                   |
+| `breakable:wall`, `breakable:floor`, `breakable:object` (each followed by ` ground` or ` structure`) | Soft walls, hatches, and other breakables. |
+
+Breakable and plate nodes carry their `entity` id in `extras` (breakables also carry the `mesh` id). The entity
+id is the level-object id the replays use. To return to the replays' frame (metres, Z up), rotate
+by +90° about X: the viewer does this.
+
+`<Map>.json` lists the map, its archive, its world id (the replays' map id), counts, and for each breakable its
+entity, group, shape, piece count and bounds (`min`, `max` in the replays' frame).
+
+## As a library
+
+The r6replay desktop app uses the crate directly:
+
+```rust
+let game = r6_maps::install::find().into_iter().next().expect("no install").path;
+let paths = r6_maps::index::select(&game)?;
+let lib = r6_maps::index::Library::build(&paths, &|msg| eprintln!("{msg}"))?;
+let info = r6_maps::export::build(&lib, "pvp13_border", out_dir, true)?;
+```
+
+## When a game update breaks it
+
+Builds differ in the type ids of every resource type except meshes. If `build` reports 0 placements, find the
+new ids by the files' structure:
+
+1. `R6MAPS_MATRIX=1 r6-maps probe <map archive>`: the type with a transform at +16 in thousands of resources is
+   the **entity**.
+2. `r6-maps survey`: the type that names the most meshes is the **wrapper**. The other type that names meshes,
+   and that entities name, is the **group**.
+3. `R6MAPS_REFS=<wrapper> r6-maps probe <map archive>`: the type that wrappers name is the **material**, and
+   `R6MAPS_REFS=<material>` gives the **texture**.
+4. The **world** is the type of the resource whose id equals a replay's map id (r6-dissect's `map.id`).
+
+Add the new ids to `ALIASES` in `src/index.rs`. [docs/heat3d-review.md](docs/heat3d-review.md) explains how
+the levels are read.
+
+## Credit
+
+The file layouts follow [3DHeat-Ext-R6](https://github.com/Holdi601/3DHeat-Ext-R6) by Holdi601 (MIT).
+[docs/heat3d-review.md](docs/heat3d-review.md) is our review of it. Decompression uses
+[oozextract](https://github.com/lvlvllvlvllvlvl/oozextract) (MIT). Details in [NOTICE.md](NOTICE.md).
+
+## License
+
+MIT. Rainbow Six Siege is a trademark of Ubisoft. This project is not affiliated with or endorsed by Ubisoft.
