@@ -50,12 +50,12 @@ A map is named by its display name (`Border`, `"Calypso Casino"`) or its archive
 
 | Distance from the building | Clustered to | Left out if smaller than |
 | -------------------------- | ------------ | ------------------------ |
-| inside                     | 6 cm         | 40 cm (clutter)          |
+| inside                     | 2 cm         | 40 cm (clutter)          |
 | up to 35 m                 | 1 m          | 1 m                      |
 | up to 120 m                | 2 m          | 3 m                      |
 | farther                    | 5 m          | 8 m                      |
 
-Border goes from 6.1M to 2.1M triangles, and 79 to 41 MB. `--full` writes the old form instead: every
+Border goes from 6.1M to 3.1M triangles, and 79 to 61 MB. `--full` writes the old form instead: every
 placement is its own node at full detail, and breakables carry their `entity` and `mesh` ids in `extras`.
 
 Node names start with the part:
@@ -64,7 +64,16 @@ Node names start with the part:
 | ---------------------------------------- | ----------------------------------------------------- |
 | `ground`, `structure`                    | Faces split by their normal: walkable or not.         |
 | `plate ground`, `plate structure`        | The wide, untextured ground plates.                   |
-| `breakable:wall`, `breakable:floor`, `breakable:object` (each followed by ` ground` or ` structure`) | Soft walls, hatches, and other breakables. |
+| `breakable:wall`, `breakable:floor`, `breakable:window`, `breakable:object` (each followed by ` ground` or ` structure`) | Soft walls, hatches and breakable floors, glass, and other breakables. |
+
+A breakable's shape comes from its bounds: a wall is at least 1.5 m across and 2 m tall, a floor is flat and at
+least 0.8 m wide, glass is a pane under 8 cm thick (upright, or flat with nothing right under it, like a skylight),
+and the rest are objects (a flat pane lying on something is a rug).
+
+The game makes the plaster of soft walls and the boards of breakable floors procedurally, so the level holds only
+their studs and joists. The bounds of every wall, floor and glass panel are in the glTF's
+`asset.extras.r6maps.panels` (`shape`, `min`, `max`, in the replays' frame), so a viewer can draw their faces.
+`asset.extras.r6maps.format` (now 3) changes when the output changes in a way that needs a rebuild.
 
 To return to the replays' frame (metres, Z up), rotate by +90° about X: the viewer does this.
 

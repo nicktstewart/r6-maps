@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 /// The level format version: levels written by an older one should be rebuilt (the viewer level changed in 0.2).
-pub const FORMAT: u32 = 2;
+pub const FORMAT: u32 = 3;
 pub const PROP_TRIANGLES: usize = 1500;
 pub const PROP_SIZE: f32 = 15.0;
 pub const PROP_BUDGET: usize = 600;
@@ -93,8 +93,12 @@ fn shape_of(lo: [f64; 3], hi: [f64; 3]) -> &'static str {
     let (across, thin, high) = (e[0].max(e[1]), e[0].min(e[1]), e[2]);
     if across >= 1.5 && thin <= 0.5 && high >= 2.0 {
         "wall"
+    } else if high <= 0.1 && thin >= 0.5 {
+        "window" // a thin flat pane: skylights and other glass laid flat
     } else if high <= 0.5 && thin >= 0.8 {
-        "floor"
+        "floor" // hatches and breakable floors (their boards are procedural: only the joists are meshes)
+    } else if thin <= 0.08 && across >= 0.4 && (0.3..=2.6).contains(&high) {
+        "window" // a thin upright pane: glass
     } else {
         "object"
     }
@@ -208,9 +212,9 @@ fn split(pos: &[[f32; 3]], tris: &[[u32; 3]], up: [f32; 3]) -> [(Vec<[f32; 3]>, 
 
 /// Detail tiers by distance (metres, across the ground) from the playable building: (reach, the cell size that
 /// pieces are clustered to, the size under which a piece is left out). Tier 0 is the building itself.
-/// In the building, 6 cm cells keep walls and floors as they are and only coarsen small curved detail; clutter
+/// In the building, 2 cm cells keep walls, floors and furniture edges as they are and only coarsen small curved detail; clutter
 /// under 40 cm (bottles, cables, debris) goes.
-const TIERS: [(f64, f32, f64); 4] = [(0.0, 0.06, 0.4), (35.0, 1.0, 1.0), (120.0, 2.0, 3.0), (f64::INFINITY, 5.0, 8.0)];
+const TIERS: [(f64, f32, f64); 4] = [(0.0, 0.02, 0.4), (35.0, 1.0, 1.0), (120.0, 2.0, 3.0), (f64::INFINITY, 5.0, 8.0)];
 /// How far around the breakable walls and hatches the building's full detail reaches.
 const CORE_MARGIN: f64 = 15.0;
 /// Merged meshes are cut into squares this wide, so the viewer can skip what is off screen.
@@ -320,6 +324,26 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
         items.push(Item { p, plate, up, light, lo: wlo, hi: whi });
     }
 
+    // each breakable's shape. A thin flat pane is glass (a skylight) when nothing is right under it, and otherwise a
+    // rug or mat lying on the floor
+    let shapes: HashMap<u64, &'static str> = breakables
+        .iter()
+        .map(|(e, (lo, hi, _, _))| {
+            let mut shape = shape_of(*lo, *hi);
+            if shape == "window" && hi[2] - lo[2] <= 0.1 {
+                let c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+                let resting = items.iter().any(|it| {
+                    !it.p.group && it.hi[2] <= lo[2] + 0.05 && it.hi[2] >= lo[2] - 0.15
+                        && (0..2).all(|k| it.lo[k] <= c[k] && it.hi[k] >= c[k])
+                });
+                if resting {
+                    shape = "object";
+                }
+            }
+            (*e, shape)
+        })
+        .collect();
+
     // pass 2: the level
     let mut w = Writer::default();
     let mut dropped = 0usize;
@@ -360,8 +384,7 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
                 split(&pos, &tris, it.up)
             });
             let kind = if p.group {
-                let b = &breakables[&p.entity];
-                format!("breakable:{} ", shape_of(b.0, b.1))
+                format!("breakable:{} ", shapes[&p.entity])
             } else if it.plate {
                 "plate ".to_string()
             } else {
@@ -431,8 +454,7 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
         });
         let node = mul(&C, &transpose(&p.matrix));
         let (kind, extras) = if p.group {
-            let b = &breakables[&p.entity];
-            (format!("breakable:{}", shape_of(b.0, b.1)), Some(json!({"entity": p.entity.to_string(), "mesh": format!("{:x}", p.mesh)})))
+            (format!("breakable:{}", shapes[&p.entity]), Some(json!({"entity": p.entity.to_string(), "mesh": format!("{:x}", p.mesh)})))
         } else if it.plate {
             ("plate".to_string(), Some(json!({"entity": p.entity.to_string()})))
         } else {
@@ -451,15 +473,20 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
     }
     let stem = file_stem(&name);
     std::fs::create_dir_all(out)?;
-    let bytes = w.write(&out.join(format!("{stem}.glb")), json!({"r6maps": {"map": name, "worldId": world.map(|x| x.to_string()), "archive": key}}))?;
     let mut list: Vec<_> = breakables
         .iter()
         .map(|(e, (lo, hi, n, via))| {
-            json!({"entity": e.to_string(), "group": format!("{via:x}"), "shape": shape_of(*lo, *hi), "pieces": n,
+            json!({"entity": e.to_string(), "group": format!("{via:x}"), "shape": shapes[e], "pieces": n,
                    "min": lo.map(|v| (v * 1000.0).round() / 1000.0), "max": hi.map(|v| (v * 1000.0).round() / 1000.0)})
         })
         .collect();
     list.sort_by_key(|b| b["entity"].as_str().unwrap_or("").parse::<u64>().unwrap_or(0));
+    // the viewer sizes reinforcements to the wall panel they sit on, so the panels' bounds travel with the level
+    let panels: Vec<_> = list.iter().filter(|b| b["shape"] != "object").map(|b| json!({"shape": b["shape"], "min": b["min"], "max": b["max"]})).collect();
+    let bytes = w.write(
+        &out.join(format!("{stem}.glb")),
+        json!({"r6maps": {"map": name, "worldId": world.map(|x| x.to_string()), "archive": key, "format": FORMAT, "panels": panels}}),
+    )?;
     let info = json!({
         "map": name, "archive": key, "worldId": world.map(|x| x.to_string()),
         "frame": "replay frame (metres, z up); the .glb is glTF Y-up: (x, y, z) written as (x, z, -y)",
