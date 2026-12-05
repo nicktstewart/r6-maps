@@ -36,6 +36,7 @@ cargo build --release
 | `build <Map>... \| --all [--game <folder>] --out <folder>` | Build levels. `--full` writes every placement at full detail.   |
 | `probe <file.forge>`                                      | Resource types in one archive (for a new game build, see below). |
 | `survey [--game <folder>]`                                | Which types name meshes, and which name those.                   |
+| `find <id>... [--game <folder>]`                          | Where resources with these ids are, their first bytes (`R6MAPS_BYTES`), and what names them. |
 
 A map is named by its display name (`Border`, `"Calypso Casino"`) or its archive key (`pvp13_border`).
 
@@ -72,8 +73,15 @@ and the rest are objects (a flat pane lying on something is a rug).
 
 The game makes the plaster of soft walls and the boards of breakable floors procedurally, so the level holds only
 their studs and joists. The bounds of every wall, floor and glass panel are in the glTF's
-`asset.extras.r6maps.panels` (`shape`, `min`, `max`, in the replays' frame), so a viewer can draw their faces.
-`asset.extras.r6maps.format` (now 3) changes when the output changes in a way that needs a rebuild.
+`asset.extras.r6maps.panels` (`entity`, `shape`, `min`, `max`, in the replays' frame), so a viewer can draw their
+faces; `objects` lists the ids of breakable furniture and decor.
+
+`asset.extras.r6maps.inputs` holds the game's destruction inputs by id: what a bullet, pellet, grenade or charge
+breaks with (`strength` on three axes), its size (`radius`, or a `box` of half sizes) and, for bullets, how far
+around the hit fragments break (`fragments`). Replays name the input of every cut by this id (r6-dissect's `cuts`),
+so the r6replay viewer sizes each cut as the game does. The layout is in `src/destruction.rs`.
+
+`asset.extras.r6maps.format` (now 4) changes when the output changes in a way that needs a rebuild.
 
 To return to the replays' frame (metres, Z up), rotate by +90° about X: the viewer does this.
 

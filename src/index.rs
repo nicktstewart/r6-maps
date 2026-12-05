@@ -57,6 +57,7 @@ pub struct Library {
     pub small: HashMap<u64, Vec<u8>>,
     pub meshes: HashMap<u64, Loc>,
     pub maps: HashMap<String, MapArchive>, // archive key (pvp04_clubhouse) -> its entities
+    pub inputs: HashMap<u64, crate::destruction::Input>, // destruction inputs, by the id replays name them with
 }
 
 /// The archives a level draws on, in name order: the map archives (all of them: maps share models), the mesh
@@ -111,6 +112,7 @@ impl Library {
             kinds: Vec<(u64, u32)>,
             small: Vec<(u64, Vec<u8>)>,
             meshes: Vec<(u64, Loc)>,
+            inputs: Vec<(u64, crate::destruction::Input)>,
             map: Option<(String, MapArchive)>,
         }
         let done = Mutex::new(0usize);
@@ -120,7 +122,7 @@ impl Library {
             .map(|(ai, f)| {
                 let name = f.path.file_name().unwrap().to_string_lossy().to_lowercase();
                 let key = map_key(&name);
-                let mut part = Part { kinds: vec![], small: vec![], meshes: vec![], map: None };
+                let mut part = Part { kinds: vec![], small: vec![], meshes: vec![], inputs: vec![], map: None };
                 let mut map = MapArchive::default();
                 for e in f.entries() {
                     let Ok(body) = forge::unpack(&f.data, &e) else { continue };
@@ -134,6 +136,10 @@ impl Library {
                         } else if KEEP_SMALL.contains(&kind) {
                             part.kinds.push((rid, kind));
                             part.small.push((rid, r.to_vec()));
+                        } else if kind == crate::destruction::INPUT {
+                            if let Some(i) = crate::destruction::read(r) {
+                                part.inputs.push((rid, i));
+                            }
                         } else if key.is_some() && kind == ENTITY {
                             map.entities.push((rid, r.to_vec()));
                         } else if key.is_some() && kind == WORLD && map.world.is_none() {
@@ -151,7 +157,7 @@ impl Library {
                 part
             })
             .collect();
-        let mut lib = Library { archives: vec![], kinds: HashMap::new(), small: HashMap::new(), meshes: HashMap::new(), maps: HashMap::new() };
+        let mut lib = Library { archives: vec![], kinds: HashMap::new(), small: HashMap::new(), meshes: HashMap::new(), maps: HashMap::new(), inputs: HashMap::new() };
         // first archive (in name order) wins, as in heat3d-r6-maps
         for part in parts {
             for (id, k) in part.kinds {
@@ -162,6 +168,9 @@ impl Library {
             }
             for (id, l) in part.meshes {
                 lib.meshes.entry(id).or_insert(l);
+            }
+            for (id, i) in part.inputs {
+                lib.inputs.entry(id).or_insert(i);
             }
             if let Some((k, m)) = part.map {
                 lib.maps.entry(k).or_insert(m);

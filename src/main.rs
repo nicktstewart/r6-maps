@@ -206,6 +206,48 @@ fn run() -> Result<()> {
             println!("kinds naming {top:08x}:");
             for ((c, k), n) in v2.iter().take(12) { println!("  {c:<6} {k:08x} {n}"); }
         }
+        Some("find") => {
+            // research: resources by id (decimal or 0x hex) in every archive of the install, with their first
+            // bytes, and the resources that name them: `r6-maps find <id>...`
+            use rayon::prelude::*;
+            let g = game(&args)?;
+            let want: std::collections::HashSet<u64> = args[1..].iter().filter(|a| !a.starts_with("--") && !std::path::Path::new(a).exists())
+                .filter_map(|a| a.strip_prefix("0x").map(|h| u64::from_str_radix(h, 16).ok()).unwrap_or_else(|| a.parse().ok())).collect();
+            let mut paths: Vec<PathBuf> = std::fs::read_dir(&g)?.filter_map(|e| e.ok()).map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("forge"))).collect();
+            paths.sort();
+            let limit: usize = std::env::var("R6MAPS_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
+            let lines: Vec<String> = paths.par_iter().flat_map(|p| {
+                let mut out = vec![];
+                let Ok(f) = r6_maps::forge::Forge::open(p) else { return out };
+                let name = p.file_name().unwrap().to_string_lossy().to_string();
+                for e in f.entries() {
+                    let Ok(body) = r6_maps::forge::unpack(&f.data, &e) else { continue };
+                    let mut o = 0usize;
+                    for &(rid, size) in &e.resources {
+                        let r = &body[o..(o + size as usize).min(body.len())];
+                        o += size as usize;
+                        let (k, _, at) = r6_maps::forge::head(r);
+                        if want.contains(&rid) {
+                            let hex: String = r.iter().take(limit).map(|b| format!("{b:02x}")).collect::<Vec<_>>().chunks(16).map(|c| c.join(" ")).collect::<Vec<_>>().join("\n    ");
+                            out.push(format!("{rid} kind {k:08x} size {size} in {name}\n    {hex}"));
+                        } else if r.len() < 65536 {
+                            for s in at..r.len().saturating_sub(8) {
+                                let v = u64::from_le_bytes(r[s..s + 8].try_into().unwrap());
+                                if want.contains(&v) {
+                                    out.push(format!("  named by {rid} kind {k:08x} size {size} at +{s} in {name}: {v}"));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            }).collect();
+            for l in lines.iter().take(400) {
+                println!("{l}");
+            }
+        }
         Some("list") => {
             let g = game(&args)?;
             let mut keys: Vec<_> = index::select(&g)?.iter().filter_map(|p| index::map_key(&p.file_name()?.to_string_lossy())).collect();

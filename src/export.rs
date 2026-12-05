@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 /// The level format version: levels written by an older one should be rebuilt (the viewer level changed in 0.2).
-pub const FORMAT: u32 = 3;
+pub const FORMAT: u32 = 4;
 pub const PROP_TRIANGLES: usize = 1500;
 pub const PROP_SIZE: f32 = 15.0;
 pub const PROP_BUDGET: usize = 600;
@@ -482,10 +482,17 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
         .collect();
     list.sort_by_key(|b| b["entity"].as_str().unwrap_or("").parse::<u64>().unwrap_or(0));
     // the viewer sizes reinforcements to the wall panel they sit on, so the panels' bounds travel with the level
-    let panels: Vec<_> = list.iter().filter(|b| b["shape"] != "object").map(|b| json!({"shape": b["shape"], "min": b["min"], "max": b["max"]})).collect();
+    // (with their ids, which replays use for the objects their cuts land on; furniture and decor ids are listed so
+    // the viewer can leave their cuts out)
+    let panels: Vec<_> = list.iter().filter(|b| b["shape"] != "object").map(|b| json!({"entity": b["entity"], "shape": b["shape"], "min": b["min"], "max": b["max"]})).collect();
+    let objects: Vec<_> = list.iter().filter(|b| b["shape"] == "object").map(|b| b["entity"].clone()).collect();
+    // and the game's destruction inputs, so the viewer can size each cut of the replay as the game does
+    let mut inputs: Vec<_> = lib.inputs.iter().collect();
+    inputs.sort_by_key(|(id, _)| **id);
+    let inputs: serde_json::Map<String, serde_json::Value> = inputs.into_iter().map(|(id, i)| (id.to_string(), json!(i))).collect();
     let bytes = w.write(
         &out.join(format!("{stem}.glb")),
-        json!({"r6maps": {"map": name, "worldId": world.map(|x| x.to_string()), "archive": key, "format": FORMAT, "panels": panels}}),
+        json!({"r6maps": {"map": name, "worldId": world.map(|x| x.to_string()), "archive": key, "format": FORMAT, "panels": panels, "objects": objects, "inputs": inputs}}),
     )?;
     let info = json!({
         "map": name, "archive": key, "worldId": world.map(|x| x.to_string()),

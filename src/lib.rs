@@ -5,6 +5,7 @@
 //! and nothing is uploaded. The archive and mesh layouts follow Holdi601's heat3d-r6-maps (MIT); see
 //! NOTICE.md.
 
+pub mod destruction;
 pub mod export;
 pub mod forge;
 pub mod glb;
