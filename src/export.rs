@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 /// The level format version: levels written by an older one should be rebuilt (the viewer level changed in 0.2).
-pub const FORMAT: u32 = 5;
+pub const FORMAT: u32 = 6;
 pub const PROP_TRIANGLES: usize = 1500;
 pub const PROP_SIZE: f32 = 15.0;
 pub const PROP_BUDGET: usize = 600;
@@ -353,6 +353,12 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
             continue;
         }
         let plate = !p.group && (whi[0] - wlo[0]).max(whi[1] - wlo[1]) >= VOLUME && level::untextured(lib, p.via, &mats, &textures, &mut plain);
+        // other untextured parts are not drawn by the game either: boxes in every window and doorway (blockers, and
+        // sound or light volumes) that would cover them
+        if !p.group && !plate && level::untextured(lib, p.via, &mats, &textures, &mut plain) {
+            *counts.entry("skipped_untextured").or_default() += 1;
+            continue;
+        }
         let up = {
             let u = [p.matrix[0][2], p.matrix[1][2], p.matrix[2][2]];
             let n = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt().max(1e-12);
@@ -576,7 +582,7 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
         "frame": "replay frame (metres, z up); the .glb is glTF Y-up: (x, y, z) written as (x, z, -y)",
         "converter": {"name": "r6-maps", "version": env!("CARGO_PKG_VERSION"), "format": FORMAT},
         "placements": items.len(), "uniqueMeshes": variants.len().max(variants_len), "droppedSmall": dropped, "nodes": if light { "merged chunks" } else { "one per placement" }, "groundTriangles": ground_tris, "structureTriangles": structure_tris,
-        "skippedFar": counts.get("skipped_far").copied().unwrap_or(0), "skippedBroken": counts.get("skipped_broken").copied().unwrap_or(0),
+        "skippedFar": counts.get("skipped_far").copied().unwrap_or(0), "skippedBroken": counts.get("skipped_broken").copied().unwrap_or(0), "skippedUntextured": counts.get("skipped_untextured").copied().unwrap_or(0),
         "bytes": bytes, "seconds": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
         "breakables": list,
     });

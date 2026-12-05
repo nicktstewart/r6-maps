@@ -80,7 +80,10 @@ A breakable's shape comes from its bounds and its pieces:
 - the rest are objects.
 
 Plates are untextured: the game does not draw them. The r6replay viewer shows them only under breakable floors and
-hatches, where they stand for the boards; elsewhere they are blockers (Villa has one over a stairwell).
+hatches, where they stand for the boards; elsewhere they are blockers (Villa has one over a stairwell). Other
+untextured parts are left out of the level (`skippedUntextured` in the `.json`): they are boxes in windows and
+doorways, such as blockers and sound or light volumes, that the game does not draw either and that would cover
+the openings.
 
 The game makes the plaster of soft walls and the boards of breakable floors procedurally, so the level holds only
 their studs and joists. The bounds of every wall, floor and glass panel are in the glTF's
@@ -93,7 +96,7 @@ around the hit fragments break (`fragments`), and the number of chunks the hole 
 (`chunks`). Replays name the input of every cut by this id (r6-dissect's `cuts`),
 so the r6replay viewer sizes each cut as the game does. The layout is in `src/destruction.rs`.
 
-`asset.extras.r6maps.format` (now 5) changes when the output changes in a way that needs a rebuild.
+`asset.extras.r6maps.format` (now 6) changes when the output changes in a way that needs a rebuild.
 
 To return to the replays' frame (metres, Z up), rotate by +90° about X: the viewer does this.
 
