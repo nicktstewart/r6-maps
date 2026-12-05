@@ -91,12 +91,14 @@ their studs and joists. The bounds of every wall, floor and glass panel are in t
 faces; `objects` lists the ids of breakable furniture and decor.
 
 `asset.extras.r6maps.inputs` holds the game's destruction inputs by id: what a bullet, pellet, grenade or charge
-breaks with (`strength` on three axes), its size (`radius`, or a `box` of half sizes) and, for bullets, how far
-around the hit fragments break (`fragments`), and the number of chunks the hole most likely breaks into
-(`chunks`). Replays name the input of every cut by this id (r6-dissect's `cuts`),
-so the r6replay viewer sizes each cut as the game does. The layout is in `src/destruction.rs`.
+breaks with (`strength` on three axes), its size (`radius`, or a `box` of half sizes with an `offset` from the cut,
+both along the cut's axes), a second, outer shape that is not understood yet (`outerBox`, `outerRadius`), for
+bullets how far around the hit fragments break (`fragments`), and how the hole breaks: the most and fewest chunks
+(`chunks`, `minChunks`) and their smallest and largest size in metres (`pieces`). Replays name the input of every
+cut by this id (r6-dissect's `cuts`), so the r6replay viewer sizes each cut as the game does. The layout is in
+`src/destruction.rs`.
 
-`asset.extras.r6maps.format` (now 6) changes when the output changes in a way that needs a rebuild.
+`asset.extras.r6maps.format` (now 7) changes when the output changes in a way that needs a rebuild.
 
 To return to the replays' frame (metres, Z up), rotate by +90° about X: the viewer does this.
 
