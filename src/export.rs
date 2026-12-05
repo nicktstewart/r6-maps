@@ -19,6 +19,8 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::path::Path;
 
+/// The level format version: levels written by an older one should be rebuilt (the viewer level changed in 0.2).
+pub const FORMAT: u32 = 2;
 pub const PROP_TRIANGLES: usize = 1500;
 pub const PROP_SIZE: f32 = 15.0;
 pub const PROP_BUDGET: usize = 600;
@@ -114,6 +116,21 @@ fn simplify(pos: &[[f32; 3]], tris: &[[u32; 3]]) -> (Vec<[f32; 3]>, Vec<[u32; 3]
     let mut best = (pos.to_vec(), tris.to_vec());
     let mut cell = diag / 256.0;
     while cell > 0.0 && cell < diag / 6.0 {
+        let Some(t) = cluster(pos, tris, lo, cell) else { break };
+        let fits = t.1.len() <= budget;
+        best = t;
+        if fits {
+            break;
+        }
+        cell *= 1.4;
+    }
+    best
+}
+
+/// Vertex clustering on a grid of `cell` (in the mesh's own units) from `lo`: every vertex moves to the mean of its
+/// cell, and triangles that collapse go. None when nothing is left.
+fn cluster(pos: &[[f32; 3]], tris: &[[u32; 3]], lo: [f32; 3], cell: f32) -> Option<(Vec<[f32; 3]>, Vec<[u32; 3]>)> {
+    {
         let mut cells: HashMap<[i64; 3], usize> = HashMap::new();
         let mut sums: Vec<([f32; 3], f32)> = Vec::new();
         let inv: Vec<usize> = pos
@@ -145,7 +162,7 @@ fn simplify(pos: &[[f32; 3]], tris: &[[u32; 3]]) -> (Vec<[f32; 3]>, Vec<[u32; 3]
             }
         }
         if t.is_empty() {
-            break;
+            return None;
         }
         let mut remap = vec![u32::MAX; sums.len()];
         let mut p2 = Vec::new();
@@ -160,15 +177,44 @@ fn simplify(pos: &[[f32; 3]], tris: &[[u32; 3]]) -> (Vec<[f32; 3]>, Vec<[u32; 3]
                 *v = remap[old];
             }
         }
-        let fits = t.len() <= budget;
-        best = (p2, t);
-        if fits {
-            break;
-        }
-        cell *= 1.4;
+        Some((p2, t))
     }
-    best
 }
+
+/// A mesh's triangles split into those facing up (ground) and the rest (structure), each with only its own vertices.
+fn split(pos: &[[f32; 3]], tris: &[[u32; 3]], up: [f32; 3]) -> [(Vec<[f32; 3]>, Vec<[u32; 3]>); 2] {
+    let mut out: [(Vec<[f32; 3]>, Vec<[u32; 3]>); 2] = Default::default();
+    let mut remap = [vec![u32::MAX; pos.len()], vec![u32::MAX; pos.len()]];
+    for t in tris {
+        let [a, b, c] = t.map(|i| pos[i as usize]);
+        let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        let upness = if len > 0.0 { (n[0] * up[0] + n[1] * up[1] + n[2] * up[2]) / len } else { 0.0 };
+        let k = if upness >= GROUND { 0 } else { 1 };
+        let tri = t.map(|i| {
+            let r = &mut remap[k][i as usize];
+            if *r == u32::MAX {
+                *r = out[k].0.len() as u32;
+                out[k].0.push(pos[i as usize]);
+            }
+            *r
+        });
+        out[k].1.push(tri);
+    }
+    out
+}
+
+/// Detail tiers by distance (metres, across the ground) from the playable building: (reach, the cell size that
+/// pieces are clustered to, the size under which a piece is left out). Tier 0 is the building itself.
+/// In the building, 6 cm cells keep walls and floors as they are and only coarsen small curved detail; clutter
+/// under 40 cm (bottles, cables, debris) goes.
+const TIERS: [(f64, f32, f64); 4] = [(0.0, 0.06, 0.4), (35.0, 1.0, 1.0), (120.0, 2.0, 3.0), (f64::INFINITY, 5.0, 8.0)];
+/// How far around the breakable walls and hatches the building's full detail reaches.
+const CORE_MARGIN: f64 = 15.0;
+/// Merged meshes are cut into squares this wide, so the viewer can skip what is off screen.
+const CHUNK: f64 = 40.0;
 
 struct Variant {
     ground: Option<usize>,
@@ -176,7 +222,10 @@ struct Variant {
     counts: (usize, usize),
 }
 
-pub fn build(lib: &Library, key: &str, out: &Path, simplify_props: bool) -> Result<serde_json::Value> {
+/// `light`: the viewer's level (merged into chunks, less detail away from the building). Without it every placement
+/// is its own node at full detail, with its ids in `extras`.
+pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_json::Value> {
+    let simplify_props = light;
     let t0 = std::time::Instant::now();
     let name = map_name(key);
     let world = lib.maps.get(key).and_then(|m| m.world);
@@ -222,6 +271,8 @@ pub fn build(lib: &Library, key: &str, out: &Path, simplify_props: bool) -> Resu
         plate: bool,
         up: [f32; 3],
         light: bool,
+        lo: [f64; 3],
+        hi: [f64; 3],
     }
     let mut items = Vec::new();
     let mut breakables: HashMap<u64, ([f64; 3], [f64; 3], usize, u64)> = HashMap::new();
@@ -266,14 +317,95 @@ pub fn build(lib: &Library, key: &str, out: &Path, simplify_props: bool) -> Resu
             }
             b.2 += 1;
         }
-        items.push(Item { p, plate, up, light });
+        items.push(Item { p, plate, up, light, lo: wlo, hi: whi });
     }
 
     // pass 2: the level
     let mut w = Writer::default();
-    let mut variants: HashMap<(u64, [i32; 3], bool), Variant> = HashMap::new();
+    let mut dropped = 0usize;
+    let mut variants_len = 0usize;
     let (mut ground_tris, mut structure_tris) = (0usize, 0usize);
-    for it in &items {
+    if light {
+        // the building: where the breakable walls and hatches are (their middle 90 %), and a margin around it
+        let mut cx: Vec<f64> = breakables.values().map(|b| (b.0[0] + b.1[0]) / 2.0).collect();
+        let mut cy: Vec<f64> = breakables.values().map(|b| (b.0[1] + b.1[1]) / 2.0).collect();
+        cx.sort_by(f64::total_cmp);
+        cy.sort_by(f64::total_cmp);
+        let q = |v: &Vec<f64>, f: f64, c: f64| if v.is_empty() { c } else { v[((v.len() - 1) as f64 * f) as usize] };
+        let core = [
+            [q(&cx, 0.05, centre[0] - 40.0) - CORE_MARGIN, q(&cy, 0.05, centre[1] - 40.0) - CORE_MARGIN],
+            [q(&cx, 0.95, centre[0] + 40.0) + CORE_MARGIN, q(&cy, 0.95, centre[1] + 40.0) + CORE_MARGIN],
+        ];
+        type Part = (Vec<[f32; 3]>, Vec<[u32; 3]>);
+        let mut cache: HashMap<(u64, [i32; 3], bool, usize), [Part; 2]> = HashMap::new();
+        let mut chunks: HashMap<(String, i64, i64), Part> = HashMap::new();
+        for it in &items {
+            let p = it.p;
+            let dx = (core[0][0] - it.hi[0]).max(it.lo[0] - core[1][0]).max(0.0);
+            let dy = (core[0][1] - it.hi[1]).max(it.lo[1] - core[1][1]).max(0.0);
+            let d = (dx * dx + dy * dy).sqrt();
+            let tier = if d <= 0.0 { 0 } else { TIERS.iter().position(|t| d <= t.0).unwrap_or(3) };
+            let (_, cell, min_size) = TIERS[tier];
+            let size = (0..3).map(|k| (it.hi[k] - it.lo[k]).powi(2)).sum::<f64>().sqrt();
+            if size < min_size {
+                dropped += 1;
+                continue;
+            }
+            let (pos, tris, lo, _) = &meshes[&p.mesh];
+            let scale = (0..3).map(|r| (0..3).map(|c| p.matrix[r][c].powi(2)).sum::<f64>().sqrt()).fold(0.0, f64::max).max(1e-6) as f32;
+            let vkey = (p.mesh, it.up.map(|v| (v * 1000.0).round() as i32), it.light, tier);
+            let parts = cache.entry(vkey).or_insert_with(|| {
+                let (pos, tris) = if it.plate { (pos.clone(), tris.clone()) } else { cluster(pos, tris, *lo, cell / scale).unwrap_or_default() };
+                let (pos, tris) = if it.light && tris.len() > PROP_BUDGET { simplify(&pos, &tris) } else { (pos, tris) };
+                split(&pos, &tris, it.up)
+            });
+            let kind = if p.group {
+                let b = &breakables[&p.entity];
+                format!("breakable:{} ", shape_of(b.0, b.1))
+            } else if it.plate {
+                "plate ".to_string()
+            } else {
+                String::new()
+            };
+            let m = mul(&C, &transpose(&p.matrix));
+            for (k, (vp, vt)) in parts.iter().enumerate() {
+                if vt.is_empty() {
+                    continue;
+                }
+                let world: Vec<[f32; 3]> = vp
+                    .iter()
+                    .map(|v| [0, 1, 2].map(|r| (m[r][0] * v[0] as f64 + m[r][1] * v[1] as f64 + m[r][2] * v[2] as f64 + m[r][3]) as f32))
+                    .collect();
+                let (sx, sz) = ((it.lo[0] + it.hi[0]) / 2.0, -(it.lo[1] + it.hi[1]) / 2.0);
+                let key = (format!("{kind}{}", if k == 0 { "ground" } else { "structure" }), (sx / CHUNK).floor() as i64, (sz / CHUNK).floor() as i64);
+                let c = chunks.entry(key).or_default();
+                let base = c.0.len() as u32;
+                c.0.extend(world);
+                c.1.extend(vt.iter().map(|t| t.map(|i| i + base)));
+                if std::env::var("R6MAPS_STATS").is_ok() {
+                    eprintln!("STAT {tier} {} {} {:.1} {} {}", vt.len(), p.mesh, size, it.light, kind.trim());
+                }
+                if k == 0 {
+                    ground_tris += vt.len()
+                } else {
+                    structure_tris += vt.len()
+                }
+            }
+        }
+        let mut keys: Vec<_> = chunks.keys().cloned().collect();
+        keys.sort();
+        const I: Mat4 = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]];
+        for k in keys {
+            let (pos, tris) = &chunks[&k];
+            let acc = w.positions(pos);
+            let name = format!("{} #{},{}", k.0, k.1, k.2);
+            let mesh = w.mesh(&name, acc, tris);
+            w.node(&name, mesh, &I, None);
+        }
+        variants_len = cache.len();
+    }
+    let mut variants: HashMap<(u64, [i32; 3], bool), Variant> = HashMap::new();
+    for it in items.iter().filter(|_| !light) {
         let p = it.p;
         let (pos, tris, _, _) = &meshes[&p.mesh];
         let vkey = (p.mesh, it.up.map(|v| (v * 1000.0).round() as i32), it.light);
@@ -331,8 +463,8 @@ pub fn build(lib: &Library, key: &str, out: &Path, simplify_props: bool) -> Resu
     let info = json!({
         "map": name, "archive": key, "worldId": world.map(|x| x.to_string()),
         "frame": "replay frame (metres, z up); the .glb is glTF Y-up: (x, y, z) written as (x, z, -y)",
-        "converter": {"name": "r6-maps", "version": env!("CARGO_PKG_VERSION")},
-        "placements": items.len(), "uniqueMeshes": variants.len(), "groundTriangles": ground_tris, "structureTriangles": structure_tris,
+        "converter": {"name": "r6-maps", "version": env!("CARGO_PKG_VERSION"), "format": FORMAT},
+        "placements": items.len(), "uniqueMeshes": variants.len().max(variants_len), "droppedSmall": dropped, "nodes": if light { "merged chunks" } else { "one per placement" }, "groundTriangles": ground_tris, "structureTriangles": structure_tris,
         "skippedFar": counts.get("skipped_far").copied().unwrap_or(0), "skippedBroken": counts.get("skipped_broken").copied().unwrap_or(0),
         "bytes": bytes, "seconds": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
         "breakables": list,

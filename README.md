@@ -6,7 +6,7 @@ desktop app and of the [r6-dissect](https://github.com/nicktstewart/r6-dissect) 
 - It reads the game's `.forge` archives read-only and writes a `.glb` (the level) and a `.json` (the
   breakable walls, hatches and objects, with their bounds) per map.
 - It finds the game installed through Ubisoft Connect or Steam.
-- It needs no Oodle DLL and writes no unpacked cache: about 20 s to index the install, then about 5 s per map.
+- It needs no Oodle DLL and writes no unpacked cache: about 20 s to index the install, then about 3 s per map.
 
 **The levels you build are Ubisoft's geometry. Keep them on your machine. Do not share, publish or
 redistribute them.** This repository and its releases contain no game data. See [NOTICE.md](NOTICE.md).
@@ -33,7 +33,7 @@ cargo build --release
 | --------------------------------------------------------- | --------------------------------------------------------------- |
 | `installs`                                                | The installations found (Ubisoft Connect, Steam).               |
 | `list [--game <folder>]`                                  | The maps in an installation.                                    |
-| `build <Map>... \| --all [--game <folder>] --out <folder>` | Build levels. `--full` keeps dense props at full detail.        |
+| `build <Map>... \| --all [--game <folder>] --out <folder>` | Build levels. `--full` writes every placement at full detail.   |
 | `probe <file.forge>`                                      | Resource types in one archive (for a new game build, see below). |
 | `survey [--game <folder>]`                                | Which types name meshes, and which name those.                   |
 
@@ -41,7 +41,24 @@ A map is named by its display name (`Border`, `"Calypso Casino"`) or its archive
 
 ## Output
 
-`<Map>.glb` is ordinary Y-up glTF. It holds one node per placed mesh, with these names:
+`<Map>.glb` is ordinary Y-up glTF, built for viewing:
+
+- **Merged.** Everything is merged into 40 m squares, one node per part and square (about 100 to 150 nodes a map,
+  instead of tens of thousands).
+- **Detail by distance.** Detail drops with distance from the building, which is where the breakable walls and
+  hatches are, plus 15 m around them:
+
+| Distance from the building | Clustered to | Left out if smaller than |
+| -------------------------- | ------------ | ------------------------ |
+| inside                     | 6 cm         | 40 cm (clutter)          |
+| up to 35 m                 | 1 m          | 1 m                      |
+| up to 120 m                | 2 m          | 3 m                      |
+| farther                    | 5 m          | 8 m                      |
+
+Border goes from 6.1M to 2.1M triangles, and 79 to 41 MB. `--full` writes the old form instead: every
+placement is its own node at full detail, and breakables carry their `entity` and `mesh` ids in `extras`.
+
+Node names start with the part:
 
 | Node name                                | Part                                                  |
 | ---------------------------------------- | ----------------------------------------------------- |
@@ -49,9 +66,7 @@ A map is named by its display name (`Border`, `"Calypso Casino"`) or its archive
 | `plate ground`, `plate structure`        | The wide, untextured ground plates.                   |
 | `breakable:wall`, `breakable:floor`, `breakable:object` (each followed by ` ground` or ` structure`) | Soft walls, hatches, and other breakables. |
 
-Breakable and plate nodes carry their `entity` id in `extras` (breakables also carry the `mesh` id). The entity
-id is the level-object id the replays use. To return to the replays' frame (metres, Z up), rotate
-by +90° about X: the viewer does this.
+To return to the replays' frame (metres, Z up), rotate by +90° about X: the viewer does this.
 
 `<Map>.json` lists the map, its archive, its world id (the replays' map id), counts, and for each breakable its
 entity, group, shape, piece count and bounds (`min`, `max` in the replays' frame).

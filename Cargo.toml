@@ -1,6 +1,6 @@
 [package]
 name = "r6-maps"
-version = "0.1.0"
+version = "0.2.0"
 description = "Build Rainbow Six Siege map levels from your own installation, for the r6replay desktop app"
 license = "MIT"
 publish = false
