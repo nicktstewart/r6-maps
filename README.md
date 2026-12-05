@@ -65,11 +65,22 @@ Node names start with the part:
 | ---------------------------------------- | ----------------------------------------------------- |
 | `ground`, `structure`                    | Faces split by their normal: walkable or not.         |
 | `plate ground`, `plate structure`        | The wide, untextured ground plates.                   |
-| `breakable:wall`, `breakable:floor`, `breakable:window`, `breakable:object` (each followed by ` ground` or ` structure`) | Soft walls, hatches and breakable floors, glass, and other breakables. |
+| `breakable:<shape>` (followed by ` ground` or ` structure`) | Breakables by shape: `wall`, `railing`, `hatch`, `floor`, `window`, `decor`, `stairs`, `object`. |
 
-A breakable's shape comes from its bounds: a wall is at least 1.5 m across and 2 m tall, a floor is flat and at
-least 0.8 m wide, glass is a pane under 8 cm thick (upright, or flat with nothing right under it, like a skylight),
-and the rest are objects (a flat pane lying on something is a rug).
+A breakable's shape comes from its bounds and its pieces:
+
+- a wall is at least 1.5 m across and 2 m tall; a `railing` (banister) is one whose pieces' feet climb steadily
+  along it, or a thin waist-high object over 1.2 m long made of 6 or more balusters;
+- a floor is flat and at least 0.8 m wide, and a `hatch` when at most 2.4 m across;
+- glass is a pane under 8 cm thick, upright or flat with nothing right under it (like a skylight); a flat pane
+  lying on something is a rug (an object);
+- `decor` is an upright pane hung on a wall's face: a static part covers it from 0 to 12 cm behind, and no part
+  holds it inside its own thickness, as a wall holds a window (paintings, posters, mirrors, screens);
+- `stairs` are objects over 1.5 m long and high whose pieces climb along them;
+- the rest are objects.
+
+Plates are untextured: the game does not draw them. The r6replay viewer shows them only under breakable floors and
+hatches, where they stand for the boards; elsewhere they are blockers (Villa has one over a stairwell).
 
 The game makes the plaster of soft walls and the boards of breakable floors procedurally, so the level holds only
 their studs and joists. The bounds of every wall, floor and glass panel are in the glTF's
@@ -78,10 +89,11 @@ faces; `objects` lists the ids of breakable furniture and decor.
 
 `asset.extras.r6maps.inputs` holds the game's destruction inputs by id: what a bullet, pellet, grenade or charge
 breaks with (`strength` on three axes), its size (`radius`, or a `box` of half sizes) and, for bullets, how far
-around the hit fragments break (`fragments`). Replays name the input of every cut by this id (r6-dissect's `cuts`),
+around the hit fragments break (`fragments`), and the number of chunks the hole most likely breaks into
+(`chunks`). Replays name the input of every cut by this id (r6-dissect's `cuts`),
 so the r6replay viewer sizes each cut as the game does. The layout is in `src/destruction.rs`.
 
-`asset.extras.r6maps.format` (now 4) changes when the output changes in a way that needs a rebuild.
+`asset.extras.r6maps.format` (now 5) changes when the output changes in a way that needs a rebuild.
 
 To return to the replays' frame (metres, Z up), rotate by +90° about X: the viewer does this.
 

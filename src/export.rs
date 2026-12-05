@@ -5,8 +5,10 @@
 //!
 //! - `ground` (faces pointing up: floors, stairs, roofs) and `structure` (walls and everything else);
 //! - `plate` for the wide untextured ground plates that run under the buildings;
-//! - `breakable:wall`, `breakable:floor` (hatches and breakable floors) and `breakable:object` (barricades,
-//!   glass, furniture...), each with the entity's id in `extras.entity`: the level-object id the replays use.
+//! - `breakable:<shape>`, each with the entity's id in `extras.entity` (the level-object id the replays use):
+//!   `wall` (soft walls), `railing` (banisters), `hatch`, `floor` (larger breakable floors), `window` (glass),
+//!   `decor` (paintings, posters, mirrors and screens hung on walls), `stairs` (breakable stair treads) and
+//!   `object` (furniture, props, barricades).
 //!
 //! The .json lists every breakable object with its bounds in the replays' frame: the facts the 2D floor
 //! plans can be checked against without shipping any geometry.
@@ -20,7 +22,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 /// The level format version: levels written by an older one should be rebuilt (the viewer level changed in 0.2).
-pub const FORMAT: u32 = 4;
+pub const FORMAT: u32 = 5;
 pub const PROP_TRIANGLES: usize = 1500;
 pub const PROP_SIZE: f32 = 15.0;
 pub const PROP_BUDGET: usize = 600;
@@ -86,6 +88,51 @@ fn transpose(a: &Mat4) -> Mat4 {
         }
     }
     m
+}
+
+/// Whether an upright pane hangs on a wall: a static part, thin through the pane, covers the pane's middle 80 %
+/// and has a face 0 to 12 cm behind the pane, while no static part holds the pane inside its own thickness.
+fn hung_on(lo: [f64; 3], hi: [f64; 3], parts: &[([f64; 3], [f64; 3])]) -> bool {
+    let n = if hi[0] - lo[0] < hi[1] - lo[1] { 0 } else { 1 };
+    let a = 1 - n;
+    let (ma, mz) = ((hi[a] - lo[a]) * 0.1, (hi[2] - lo[2]) * 0.1);
+    let covers = |plo: &[f64; 3], phi: &[f64; 3]| plo[a] <= lo[a] + ma && phi[a] >= hi[a] - ma && plo[2] <= lo[2] + mz && phi[2] >= hi[2] - mz;
+    let mut backed = false;
+    for (plo, phi) in parts {
+        if !covers(plo, phi) || phi[n] - plo[n] > 0.8 {
+            continue;
+        }
+        if plo[n] < lo[n] - 0.005 && phi[n] > hi[n] + 0.005 {
+            return false; // set inside the wall: a window
+        }
+        let gap = (lo[n] - phi[n]).max(plo[n] - hi[n]);
+        if (-0.03..=0.12).contains(&gap) {
+            backed = true;
+        }
+    }
+    backed
+}
+
+/// Whether a breakable's pieces climb along it: the lowest piece in each 25 cm slice across the panel rises by more
+/// than 0.8 m, in step with the position (correlation above 0.9).
+fn sloped(lo: [f64; 3], hi: [f64; 3], pieces: &[([f64; 3], [f64; 3])]) -> bool {
+    let ax = if hi[0] - lo[0] >= hi[1] - lo[1] { 0 } else { 1 };
+    let n = (((hi[ax] - lo[ax]) / 0.25).ceil() as usize).max(1);
+    let mut feet = vec![f64::INFINITY; n];
+    for (plo, phi) in pieces {
+        let mid = (plo[ax] + phi[ax]) / 2.0;
+        let k = (((mid - lo[ax]) / 0.25).max(0.0) as usize).min(n - 1);
+        feet[k] = feet[k].min(plo[2]);
+    }
+    let pts: Vec<(f64, f64)> = feet.iter().enumerate().filter(|(_, z)| z.is_finite()).map(|(k, z)| (k as f64, *z)).collect();
+    if pts.len() < 4 {
+        return false;
+    }
+    let (zmin, zmax) = pts.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, p| (a.0.min(p.1), a.1.max(p.1)));
+    let m = pts.len() as f64;
+    let (mx, mz) = (pts.iter().map(|p| p.0).sum::<f64>() / m, pts.iter().map(|p| p.1).sum::<f64>() / m);
+    let (sxz, sxx, szz) = pts.iter().fold((0.0, 0.0, 0.0), |a, p| (a.0 + (p.0 - mx) * (p.1 - mz), a.1 + (p.0 - mx).powi(2), a.2 + (p.1 - mz).powi(2)));
+    zmax - zmin > 0.8 && sxx > 0.0 && szz > 0.0 && (sxz / (sxx * szz).sqrt()).abs() > 0.9
 }
 
 fn shape_of(lo: [f64; 3], hi: [f64; 3]) -> &'static str {
@@ -326,6 +373,11 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
 
     // each breakable's shape. A thin flat pane is glass (a skylight) when nothing is right under it, and otherwise a
     // rug or mat lying on the floor
+    let mut pieces: HashMap<u64, Vec<([f64; 3], [f64; 3])>> = HashMap::new();
+    for it in items.iter().filter(|it| it.p.group) {
+        pieces.entry(it.p.entity).or_default().push((it.lo, it.hi));
+    }
+    let statics: Vec<([f64; 3], [f64; 3])> = items.iter().filter(|it| !it.p.group).map(|it| (it.lo, it.hi)).collect();
     let shapes: HashMap<u64, &'static str> = breakables
         .iter()
         .map(|(e, (lo, hi, _, _))| {
@@ -340,10 +392,35 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
                     shape = "object";
                 }
             }
+            // a hatch: a breakable floor of at most 2.4 m across (the larger ones are floors players blow through)
+            if shape == "floor" && (hi[0] - lo[0]).max(hi[1] - lo[1]) <= 2.4 {
+                shape = "hatch";
+            }
+            // a painting, poster, mirror or screen: an upright pane hung on a wall's face, not set in an opening.
+            // Something solid ends within 12 cm behind it and covers it, and nothing it lies in runs through it.
+            if shape == "window" && hi[2] - lo[2] > 0.1 && hung_on(*lo, *hi, &statics) {
+                shape = "decor";
+            }
+            // a stair banister: a wall-sized panel whose balusters climb along it, so its pieces' feet rise
+            // steadily from one end to the other (a wall with a window rises and falls again)
+            if shape == "wall" && sloped(*lo, *hi, pieces.get(e).map(|v| v.as_slice()).unwrap_or(&[])) {
+                shape = "railing";
+            }
+            // a level banister (along a landing or a gallery): a thin breakable object, waist high and over 1.2 m
+            // long, made of many balusters
+            let thin = (hi[0] - lo[0]).min(hi[1] - lo[1]);
+            if shape == "object" && thin <= 0.3 && (hi[0] - lo[0]).max(hi[1] - lo[1]) >= 1.2 && (0.7..=1.4).contains(&(hi[2] - lo[2]))
+                && pieces.get(e).map(|v| v.len()).unwrap_or(0) >= 6 {
+                shape = "railing";
+            }
+            // stairs: a breakable object over 1.5 m long and high whose pieces climb along it
+            if shape == "object" && (hi[0] - lo[0]).max(hi[1] - lo[1]) >= 1.5 && hi[2] - lo[2] >= 1.5
+                && sloped(*lo, *hi, pieces.get(e).map(|v| v.as_slice()).unwrap_or(&[])) {
+                shape = "stairs";
+            }
             (*e, shape)
         })
         .collect();
-
     // pass 2: the level
     let mut w = Writer::default();
     let mut dropped = 0usize;
@@ -484,8 +561,8 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
     // the viewer sizes reinforcements to the wall panel they sit on, so the panels' bounds travel with the level
     // (with their ids, which replays use for the objects their cuts land on; furniture and decor ids are listed so
     // the viewer can leave their cuts out)
-    let panels: Vec<_> = list.iter().filter(|b| b["shape"] != "object").map(|b| json!({"entity": b["entity"], "shape": b["shape"], "min": b["min"], "max": b["max"]})).collect();
-    let objects: Vec<_> = list.iter().filter(|b| b["shape"] == "object").map(|b| b["entity"].clone()).collect();
+    let panels: Vec<_> = list.iter().filter(|b| b["shape"] != "object" && b["shape"] != "stairs").map(|b| json!({"entity": b["entity"], "shape": b["shape"], "min": b["min"], "max": b["max"]})).collect();
+    let objects: Vec<_> = list.iter().filter(|b| b["shape"] == "object" || b["shape"] == "stairs").map(|b| b["entity"].clone()).collect();
     // and the game's destruction inputs, so the viewer can size each cut of the replay as the game does
     let mut inputs: Vec<_> = lib.inputs.iter().collect();
     inputs.sort_by_key(|(id, _)| **id);

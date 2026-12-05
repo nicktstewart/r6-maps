@@ -10,6 +10,8 @@
 //! - 38 bytes on, six f32: a box's half sizes (-x, +x, -y, +y, -z, +z), zero for spheres.
 //! - then two f32: the radius (for a box, the radius of the sphere around it).
 //! - 18 bytes on, one f32: how far around the hit fragments break off (bullets only).
+//! - 152 bytes after the -1.92, one f32: most likely the number of chunks the hole breaks into (8 to 16 for
+//!   bullets, 20 for the impact grenade). The game breaks walls procedurally, so no hole shapes are stored.
 
 pub const INPUT: u32 = 0x95216C40;
 
@@ -23,6 +25,8 @@ pub struct Input {
     pub radius: f64,
     #[serde(skip_serializing_if = "is_zero")]
     pub fragments: f64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub chunks: f64,
 }
 
 fn is_zero(v: &f64) -> bool {
@@ -54,8 +58,9 @@ pub fn read(r: &[u8]) -> Option<Input> {
     }
     let radius = round(f32_at(r, m + 66)?);
     let fragments = round(f32_at(r, m + 84)?);
+    let chunks = f32_at(r, m + 152).map(round).filter(|c| (1.0..=100.0).contains(c) && c.fract() == 0.0).unwrap_or(0.0);
     if !(0.0..50.0).contains(&radius) || half.iter().any(|h| !(0.0..50.0).contains(h)) || !(0.0..5.0).contains(&fragments) {
         return None;
     }
-    Some(Input { kind, strength, half: half.iter().any(|h| *h > 0.0).then_some(half), radius, fragments })
+    Some(Input { kind, strength, half: half.iter().any(|h| *h > 0.0).then_some(half), radius, fragments, chunks })
 }
