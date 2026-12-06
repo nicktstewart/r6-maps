@@ -643,6 +643,11 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
         .collect();
     if std::env::var("R6MAPS_STATS").is_ok() {
         eprintln!("STUCK {} on {} walls", stuck.iter().filter(|s| **s).count(), walls.len());
+        if std::env::var("R6MAPS_STUCK").is_ok() {
+            for (it, _) in items.iter().zip(&stuck).filter(|(_, s)| **s) {
+                eprintln!("STUCKAT {:x} {:?}", it.p.mesh, [0, 1, 2].map(|k| ((it.hi[k] - it.lo[k]) * 100.0).round() / 100.0));
+            }
+        }
     }
 
     // pass 2: the level
