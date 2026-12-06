@@ -65,14 +65,16 @@ Node names start with the part:
 | ---------------------------------------- | ----------------------------------------------------- |
 | `ground`, `structure`                    | Faces split by their normal: walkable or not.         |
 | `plate ground`, `plate structure`        | The wide, untextured ground plates.                   |
-| `plate boards ground`, `plate boards structure` | Plates under board floors, lifted over the joists. |
+| `plate boards ground` | The boards of board floors: flat rectangles over the joists that stand on a plate. |
 | `breakable:<shape>` (followed by ` ground` or ` structure`) | Breakables by shape: `wall`, `railing`, `hatch`, `floor`, `window`, `decor`, `stairs`, `object`. |
 
 A breakable's shape comes from its bounds and its pieces:
 
 - a wall is at least 1.5 m across and 2 m tall; a `railing` (banister) is one whose pieces' feet climb steadily
   along it, or a thin waist-high object over 1.2 m long made of 6 or more balusters;
-- a floor is flat and at least 0.8 m wide, and a `hatch` when at most 2.4 m across;
+- a floor is flat and at least 0.8 m wide, and a `hatch` when at most 2.4 m across. Either must lie flush with
+  the floor around it (within 15 cm of its top, just outside at least two of its edges); breakable table tops and
+  counters (Kafe: 1.6 m tops 0.8 m over the floor) are objects;
 - glass is a pane under 8 cm thick, upright or flat with nothing right under it (like a skylight); a flat pane
   lying on something is a rug (an object);
 - `decor` is an upright pane hung on a wall's face: a static part covers it from 0 to 12 cm behind, and no part
@@ -81,9 +83,11 @@ A breakable's shape comes from its bounds and its pieces:
 - the rest are objects.
 
 Plates are untextured: the game does not draw them. A plate that joists stand over (at least 30 % of it, rising
-up to 35 cm above it) lies under a board floor, whose boards the game makes when it plays: it is written as
-`plate boards`, lifted to 3 cm over the joists' most common top (Consulate 2F: plate 7.60 m, joists 7.75 m,
-boards 7.78 m), and the r6replay viewer draws it everywhere. The viewer shows other plates only under breakable
+up to 35 cm above it, and starting at most 60 cm under its top, so stairs that end near it do not count) lies
+under a board floor, whose boards the game makes when it plays. r6-maps writes the boards as `plate boards`:
+flat rectangles 3 cm over the joists' most common top (Consulate 2F: plate 7.60 m, joists 7.75 m, boards
+7.78 m), only over the joists' triangles seen from above, on a 25 cm grid with gaps up to 1 m closed. Plates run
+under stairwells too, the joists do not, so stairwells stay open. The r6replay viewer draws the boards everywhere. The viewer shows other plates only under breakable
 floors and hatches, where they stand for the boards; elsewhere they are blockers (Villa has one over a stairwell). Other
 untextured parts are left out of the level (`skippedUntextured` in the `.json`): they are boxes in windows and
 doorways, such as blockers and sound or light volumes, that the game does not draw either and that would cover
@@ -102,7 +106,7 @@ bullets how far around the hit fragments break (`fragments`), and how the hole b
 cut by this id (r6-dissect's `cuts`), so the r6replay viewer sizes each cut as the game does. The layout is in
 `src/destruction.rs`.
 
-`asset.extras.r6maps.format` (now 8) changes when the output changes in a way that needs a rebuild.
+`asset.extras.r6maps.format` (now 9) changes when the output changes in a way that needs a rebuild.
 
 To return to the replays' frame (metres, Z up), rotate by +90° about X: the viewer does this.
 
