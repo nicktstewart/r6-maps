@@ -65,6 +65,7 @@ Node names start with the part:
 | ---------------------------------------- | ----------------------------------------------------- |
 | `ground`, `structure`                    | Faces split by their normal: walkable or not.         |
 | `plate ground`, `plate structure`        | The wide, untextured ground plates.                   |
+| `plate boards ground`, `plate boards structure` | Plates under board floors, lifted over the joists. |
 | `breakable:<shape>` (followed by ` ground` or ` structure`) | Breakables by shape: `wall`, `railing`, `hatch`, `floor`, `window`, `decor`, `stairs`, `object`. |
 
 A breakable's shape comes from its bounds and its pieces:
@@ -79,8 +80,11 @@ A breakable's shape comes from its bounds and its pieces:
 - `stairs` are objects over 1.5 m long and high whose pieces climb along them;
 - the rest are objects.
 
-Plates are untextured: the game does not draw them. The r6replay viewer shows them only under breakable floors and
-hatches, where they stand for the boards; elsewhere they are blockers (Villa has one over a stairwell). Other
+Plates are untextured: the game does not draw them. A plate that joists stand over (at least 30 % of it, rising
+up to 35 cm above it) lies under a board floor, whose boards the game makes when it plays: it is written as
+`plate boards`, lifted to 3 cm over the joists' most common top (Consulate 2F: plate 7.60 m, joists 7.75 m,
+boards 7.78 m), and the r6replay viewer draws it everywhere. The viewer shows other plates only under breakable
+floors and hatches, where they stand for the boards; elsewhere they are blockers (Villa has one over a stairwell). Other
 untextured parts are left out of the level (`skippedUntextured` in the `.json`): they are boxes in windows and
 doorways, such as blockers and sound or light volumes, that the game does not draw either and that would cover
 the openings.
@@ -98,7 +102,7 @@ bullets how far around the hit fragments break (`fragments`), and how the hole b
 cut by this id (r6-dissect's `cuts`), so the r6replay viewer sizes each cut as the game does. The layout is in
 `src/destruction.rs`.
 
-`asset.extras.r6maps.format` (now 7) changes when the output changes in a way that needs a rebuild.
+`asset.extras.r6maps.format` (now 8) changes when the output changes in a way that needs a rebuild.
 
 To return to the replays' frame (metres, Z up), rotate by +90° about X: the viewer does this.
 

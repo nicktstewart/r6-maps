@@ -4,7 +4,9 @@
 //! nothing is mirrored. Nodes are named for what they are:
 //!
 //! - `ground` (faces pointing up: floors, stairs, roofs) and `structure` (walls and everything else);
-//! - `plate` for the wide untextured ground plates that run under the buildings;
+//! - `plate` for the wide untextured ground plates that run under the buildings, and `plate boards` for a plate with
+//!   joists standing on it: the footprint of a breakable board floor, whose boards the game makes when it plays.
+//!   It is lifted to just over the joists' tops, where the boards are;
 //! - `breakable:<shape>`, each with the entity's id in `extras.entity` (the level-object id the replays use):
 //!   `wall` (soft walls), `railing` (banisters), `hatch`, `floor` (larger breakable floors), `window` (glass),
 //!   `decor` (paintings, posters, mirrors and screens hung on walls), `stairs` (breakable stair treads) and
@@ -22,12 +24,18 @@ use std::collections::HashMap;
 use std::path::Path;
 
 /// The level format version: levels written by an older one should be rebuilt (the viewer level changed in 0.2).
-pub const FORMAT: u32 = 7;
+pub const FORMAT: u32 = 8;
 pub const PROP_TRIANGLES: usize = 1500;
 pub const PROP_SIZE: f32 = 15.0;
 pub const PROP_BUDGET: usize = 600;
 pub const VOLUME: f64 = 20.0;
 pub const GROUND: f32 = 0.7;
+/// How far above a plate the joists of a board floor reach (Consulate 2F: plate 7.60 m, joist tops 7.75 m), and
+/// how far over their tops the boards are drawn.
+const BOARDS_REACH: f64 = 0.35;
+const BOARDS_OVER: f64 = 0.03;
+/// The share of a plate the joists must stand over.
+const BOARDS_COVER: f64 = 0.3;
 pub const REACH: f64 = 600.0;
 /// glTF (Y up) from the replays' frame: (x, y, z) -> (x, z, -y).
 const C: Mat4 = [[1., 0., 0., 0.], [0., 0., 1., 0.], [0., -1., 0., 0.], [0., 0., 0., 1.]];
@@ -427,6 +435,42 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
             (*e, shape)
         })
         .collect();
+    // plates with joists standing on them: breakable board floors, lifted to just over the joists' tops
+    let lifts: Vec<f64> = items
+        .iter()
+        .map(|it| {
+            if !it.plate || it.hi[2] - it.lo[2] > 0.3 {
+                return 0.0;
+            }
+            let top = it.hi[2];
+            let area = (0..2).map(|k| (it.hi[k] - it.lo[k]).max(0.01)).product::<f64>();
+            let mut tops: Vec<(f64, f64)> = Vec::new(); // (how far over the plate, area over it)
+            for o in &items {
+                if o.plate || o.p.group || o.lo[2] >= top - 0.02 || o.hi[2] <= top + 0.02 || o.hi[2] > top + BOARDS_REACH {
+                    continue;
+                }
+                let over = (0..2).map(|k| (o.hi[k].min(it.hi[k]) - o.lo[k].max(it.lo[k])).max(0.0)).product::<f64>();
+                let own = (0..2).map(|k| (o.hi[k] - o.lo[k]).max(0.01)).product::<f64>();
+                if over >= 0.5 * own {
+                    tops.push((o.hi[2] - top, over));
+                }
+            }
+            if std::env::var("R6MAPS_BOARDS").is_ok() && !tops.is_empty() {
+                eprintln!("BOARDS plate {:?}-{:?} parts {} cover {:.2}", it.lo.map(|v| v.round()), it.hi.map(|v| (v * 100.0).round() / 100.0), tops.len(), tops.iter().map(|t| t.1).sum::<f64>() / area);
+            }
+            // joists stand over much of a board floor's plate; a curb or a step on a ground plate does not
+            if tops.iter().map(|t| t.1).sum::<f64>() < BOARDS_COVER * area {
+                return 0.0;
+            }
+            // the joists' top: where most of what stands on the plate ends
+            tops.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let half = tops.iter().map(|t| t.1).sum::<f64>() / 2.0;
+            let mut acc = 0.0;
+            let reach = tops.iter().find(|t| { acc += t.1; acc >= half }).map(|t| t.0).unwrap_or(0.0);
+            reach + BOARDS_OVER
+        })
+        .collect();
+
     // pass 2: the level
     let mut w = Writer::default();
     let mut dropped = 0usize;
@@ -446,7 +490,7 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
         type Part = (Vec<[f32; 3]>, Vec<[u32; 3]>);
         let mut cache: HashMap<(u64, [i32; 3], bool, usize), [Part; 2]> = HashMap::new();
         let mut chunks: HashMap<(String, i64, i64), Part> = HashMap::new();
-        for it in &items {
+        for (i, it) in items.iter().enumerate() {
             let p = it.p;
             let dx = (core[0][0] - it.hi[0]).max(it.lo[0] - core[1][0]).max(0.0);
             let dy = (core[0][1] - it.hi[1]).max(it.lo[1] - core[1][1]).max(0.0);
@@ -468,12 +512,15 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
             });
             let kind = if p.group {
                 format!("breakable:{} ", shapes[&p.entity])
+            } else if it.plate && lifts[i] > 0.0 {
+                "plate boards ".to_string()
             } else if it.plate {
                 "plate ".to_string()
             } else {
                 String::new()
             };
-            let m = mul(&C, &transpose(&p.matrix));
+            let mut m = mul(&C, &transpose(&p.matrix));
+            m[1][3] += lifts[i]; // glTF's y is up
             for (k, (vp, vt)) in parts.iter().enumerate() {
                 if vt.is_empty() {
                     continue;
@@ -511,7 +558,7 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
         variants_len = cache.len();
     }
     let mut variants: HashMap<(u64, [i32; 3], bool), Variant> = HashMap::new();
-    for it in items.iter().filter(|_| !light) {
+    for (i, it) in items.iter().enumerate().filter(|_| !light) {
         let p = it.p;
         let (pos, tris, _, _) = &meshes[&p.mesh];
         let vkey = (p.mesh, it.up.map(|v| (v * 1000.0).round() as i32), it.light);
@@ -535,9 +582,12 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
                 counts: (g.len(), s.len()),
             }
         });
-        let node = mul(&C, &transpose(&p.matrix));
+        let mut node = mul(&C, &transpose(&p.matrix));
+        node[1][3] += lifts[i]; // glTF's y is up
         let (kind, extras) = if p.group {
             (format!("breakable:{}", shapes[&p.entity]), Some(json!({"entity": p.entity.to_string(), "mesh": format!("{:x}", p.mesh)})))
+        } else if it.plate && lifts[i] > 0.0 {
+            ("plate boards".to_string(), Some(json!({"entity": p.entity.to_string()})))
         } else if it.plate {
             ("plate".to_string(), Some(json!({"entity": p.entity.to_string()})))
         } else {
