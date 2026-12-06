@@ -66,6 +66,7 @@ Node names start with the part:
 | `ground`, `structure`                    | Faces split by their normal: walkable or not.         |
 | `plate ground`, `plate structure`        | The wide, untextured ground plates.                   |
 | `plate boards ground` | The boards of board floors: flat rectangles over the joists that stand on a plate. |
+| `decor ground`, `decor structure` | Posters, signs and boards stuck flat on a soft wall: thin upright fixed parts at least 30 cm wide inside its bounds. They are not breakable and would hide its holes. |
 | `breakable:<shape>` (followed by ` ground` or ` structure`) | Breakables by shape: `wall`, `railing`, `hatch`, `floor`, `window`, `decor`, `stairs`, `object`. |
 
 A breakable's shape comes from its bounds and its pieces:
@@ -106,7 +107,7 @@ bullets how far around the hit fragments break (`fragments`), and how the hole b
 cut by this id (r6-dissect's `cuts`), so the r6replay viewer sizes each cut as the game does. The layout is in
 `src/destruction.rs`.
 
-`asset.extras.r6maps.format` (now 9) changes when the output changes in a way that needs a rebuild.
+`asset.extras.r6maps.format` (now 10) changes when the output changes in a way that needs a rebuild.
 
 To return to the replays' frame (metres, Z up), rotate by +90° about X: the viewer does this.
 

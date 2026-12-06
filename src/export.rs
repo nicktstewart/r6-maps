@@ -7,6 +7,7 @@
 //! - `plate` for the wide untextured ground plates that run under the buildings, and `plate boards` for the boards of a
 //!   breakable board floor, which the game makes when it plays: flat rectangles just over the tops of the joists
 //!   that stand on a plate, only where they stand (a plate runs under stairwells and shafts too, the joists do not);
+//! - `decor` for posters, signs and boards stuck flat on a soft wall: thin upright fixed parts inside its bounds;
 //! - `breakable:<shape>`, each with the entity's id in `extras.entity` (the level-object id the replays use):
 //!   `wall` (soft walls), `railing` (banisters), `hatch`, `floor` (larger breakable floors), `window` (glass),
 //!   `decor` (paintings, posters, mirrors and screens hung on walls), `stairs` (breakable stair treads) and
@@ -24,7 +25,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 /// The level format version: levels written by an older one should be rebuilt (the viewer level changed in 0.2).
-pub const FORMAT: u32 = 9;
+pub const FORMAT: u32 = 10;
 pub const PROP_TRIANGLES: usize = 1500;
 pub const PROP_SIZE: f32 = 15.0;
 pub const PROP_BUDGET: usize = 600;
@@ -620,6 +621,30 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
         })
         .collect();
 
+    // posters, signs and boards stuck flat on a soft wall: thin upright fixed parts inside a wall panel's bounds
+    // (with 15 cm either side). They are not breakable, so they would hide the wall's holes
+    let walls: Vec<([f64; 3], [f64; 3])> = breakables.iter().filter(|(e, _)| shapes[*e] == "wall").map(|(_, b)| (b.0, b.1)).collect();
+    let stuck: Vec<bool> = items
+        .iter()
+        .map(|it| {
+            let e = [0, 1, 2].map(|k| it.hi[k] - it.lo[k]);
+            // (at least 30 cm wide: the trim strips at a wall's ends stay)
+            if it.p.group || it.plate || e[0].min(e[1]) > 0.08 || e[0].max(e[1]) < 0.3 || e[2] < 0.2 {
+                return false;
+            }
+            walls.iter().any(|(lo, hi)| {
+                let thin = if hi[0] - lo[0] < hi[1] - lo[1] { 0 } else { 1 };
+                (0..3).all(|k| {
+                    let pad = if k == thin { 0.15 } else { 0.05 };
+                    it.lo[k] >= lo[k] - pad && it.hi[k] <= hi[k] + pad
+                })
+            })
+        })
+        .collect();
+    if std::env::var("R6MAPS_STATS").is_ok() {
+        eprintln!("STUCK {} on {} walls", stuck.iter().filter(|s| **s).count(), walls.len());
+    }
+
     // pass 2: the level
     let mut w = Writer::default();
     let mut dropped = 0usize;
@@ -670,6 +695,8 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
             }
             let kind = if p.group {
                 format!("breakable:{} ", shapes[&p.entity])
+            } else if stuck[i] {
+                "decor ".to_string()
             } else if it.plate {
                 "plate ".to_string()
             } else {
@@ -748,6 +775,8 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
         }
         let (kind, extras) = if p.group {
             (format!("breakable:{}", shapes[&p.entity]), Some(json!({"entity": p.entity.to_string(), "mesh": format!("{:x}", p.mesh)})))
+        } else if stuck[i] {
+            ("decor".to_string(), None)
         } else if it.plate {
             ("plate".to_string(), Some(json!({"entity": p.entity.to_string()})))
         } else {
