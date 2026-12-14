@@ -149,4 +149,4 @@ The file layouts follow [3DHeat-Ext-R6](https://github.com/Holdi601/3DHeat-Ext-R
 
 ## License
 
-MIT. Rainbow Six Siege is a trademark of Ubisoft. This project is not affiliated with or endorsed by Ubisoft.
+[GNU AGPL v3 or later](LICENSE), from version 0.3 on; earlier versions were released under MIT. Rainbow Six Siege is a trademark of Ubisoft. This project is not affiliated with or endorsed by Ubisoft.
