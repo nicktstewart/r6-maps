@@ -92,7 +92,9 @@ under stairwells too, the joists do not, so stairwells stay open. The r6replay v
 floors and hatches, where they stand for the boards; elsewhere they are blockers (Villa has one over a stairwell). Other
 untextured parts are left out of the level (`skippedUntextured` in the `.json`): they are boxes in windows and
 doorways, such as blockers and sound or light volumes, that the game does not draw either and that would cover
-the openings.
+the openings. Hulls the game does not draw are left out too (`skippedHulls`): huge shapes of big faces that
+reach far over the building and stand steep faces in its rooms. Fortress places one 140 m hull 59 times around
+the fort; no other map has one.
 
 The game makes the plaster of soft walls and the boards of breakable floors procedurally, so the level holds only
 their studs and joists. The bounds of every wall, floor and glass panel are in the glTF's

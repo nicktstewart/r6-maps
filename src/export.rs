@@ -24,8 +24,8 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::path::Path;
 
-/// The level format version: levels written by an older one should be rebuilt (the viewer level changed in 0.2).
-pub const FORMAT: u32 = 10;
+/// The level format version: levels written by an older one should be rebuilt (the viewer level changed in 0.2; 11 leaves out hulls).
+pub const FORMAT: u32 = 11;
 pub const PROP_TRIANGLES: usize = 1500;
 pub const PROP_SIZE: f32 = 15.0;
 pub const PROP_BUDGET: usize = 600;
@@ -365,6 +365,11 @@ fn split(pos: &[[f32; 3]], tris: &[[u32; 3]], up: [f32; 3]) -> [(Vec<[f32; 3]>, 
 const TIERS: [(f64, f32, f64); 4] = [(0.0, 0.02, 0.4), (35.0, 1.0, 1.0), (120.0, 2.0, 3.0), (f64::INFINITY, 5.0, 8.0)];
 /// How far around the breakable walls and hatches the building's full detail reaches.
 const CORE_MARGIN: f64 = 15.0;
+/// A hull the game does not draw: its faces' median edge is at least this long (metres), it reaches this far over
+/// the building's top, and its placements stand at least `HULL_FACES` steep faces in the building.
+const HULL_EDGE: f64 = 8.0;
+const HULL_OVER: f64 = 15.0;
+const HULL_FACES: usize = 10;
 /// Merged meshes are cut into squares this wide, so the viewer can skip what is off screen.
 const CHUNK: f64 = 40.0;
 
@@ -477,6 +482,54 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
         }
         items.push(Item { p, plate, up, light, lo: wlo, hi: whi });
     }
+
+    // hulls the game never draws: Fortress places one 140 m rock-like hull 59 times at random angles around the
+    // fort, and its faces would stand as giant planes through the rooms. A hull is made of big faces (median edge
+    // `HULL_EDGE`), reaches well over the building's top, and stands steep faces in its rooms; terrain, cliffs,
+    // roofs and floors are not all of these
+    let (mut blo, mut bhi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for b in breakables.values() {
+        for k in 0..3 {
+            blo[k] = blo[k].min(b.0[k]);
+            bhi[k] = bhi[k].max(b.1[k]);
+        }
+    }
+    let mut through: HashMap<u64, usize> = HashMap::new();
+    for it in &items {
+        if it.p.group || it.plate || it.hi[2] < bhi[2] + HULL_OVER {
+            continue;
+        }
+        let (pos, tris, _, _) = &meshes[&it.p.mesh];
+        let m = &it.p.matrix;
+        let w = |v: [f32; 3]| [0, 1, 2].map(|c| (0..3).map(|k| v[k] as f64 * m[k][c]).sum::<f64>() + m[3][c]);
+        let mut edges: Vec<f64> = Vec::with_capacity(tris.len());
+        let mut steep = 0usize;
+        for t in tris {
+            let [a, b, c] = t.map(|i| w(pos[i as usize]));
+            let d = |p: [f64; 3], q: [f64; 3]| ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt();
+            edges.push(d(a, b).max(d(b, c)).max(d(c, a)));
+            let g = [0, 1, 2].map(|k| (a[k] + b[k] + c[k]) / 3.0);
+            let (u, v) = ([0, 1, 2].map(|k| b[k] - a[k]), [0, 1, 2].map(|k| c[k] - a[k]));
+            let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+            let up = n[2].abs() / (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-12);
+            if up < 0.9 && g[0] > blo[0] && g[0] < bhi[0] && g[1] > blo[1] && g[1] < bhi[1] && g[2] > blo[2] + 1.0 && g[2] < bhi[2] {
+                steep += 1;
+            }
+        }
+        edges.sort_by(f64::total_cmp);
+        if steep > 0 && edges[edges.len() / 2] >= HULL_EDGE {
+            *through.entry(it.p.mesh).or_default() += steep;
+        }
+    }
+    through.retain(|_, n| *n >= HULL_FACES);
+    if std::env::var("R6MAPS_STATS").is_ok() {
+        for (m, n) in &through {
+            eprintln!("HULL {name} {m:x}: {n} steep faces in the building");
+        }
+    }
+    let before = items.len();
+    items.retain(|it| it.p.group || !through.contains_key(&it.p.mesh));
+    *counts.entry("skipped_hulls").or_default() += before - items.len();
 
     // each breakable's shape. A thin flat pane is glass (a skylight) when nothing is right under it, and otherwise a
     // rug or mat lying on the floor
@@ -826,7 +879,7 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
         "frame": "replay frame (metres, z up); the .glb is glTF Y-up: (x, y, z) written as (x, z, -y)",
         "converter": {"name": "r6-maps", "version": env!("CARGO_PKG_VERSION"), "format": FORMAT},
         "placements": items.len(), "uniqueMeshes": variants.len().max(variants_len), "droppedSmall": dropped, "nodes": if light { "merged chunks" } else { "one per placement" }, "groundTriangles": ground_tris, "structureTriangles": structure_tris,
-        "skippedFar": counts.get("skipped_far").copied().unwrap_or(0), "skippedBroken": counts.get("skipped_broken").copied().unwrap_or(0), "skippedUntextured": counts.get("skipped_untextured").copied().unwrap_or(0),
+        "skippedFar": counts.get("skipped_far").copied().unwrap_or(0), "skippedBroken": counts.get("skipped_broken").copied().unwrap_or(0), "skippedUntextured": counts.get("skipped_untextured").copied().unwrap_or(0), "skippedHulls": counts.get("skipped_hulls").copied().unwrap_or(0),
         "bytes": bytes, "seconds": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
         "breakables": list,
     });
