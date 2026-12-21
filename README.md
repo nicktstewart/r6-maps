@@ -1,4 +1,4 @@
-# r6-maps
+﻿# r6-maps
 
 r6-maps builds Rainbow Six Siege map levels from **your own installation**, for the 3D view of the r6replay
 desktop app and of the [r6-dissect](https://github.com/nicktstewart/r6-dissect) viewer.
@@ -96,6 +96,12 @@ the openings. Hulls the game does not draw are left out too (`skippedHulls`): hu
 reach far over the building and stand steep faces in its rooms. Fortress places one 140 m hull 59 times around
 the fort; no other map has one.
 
+Trees and tall hedges (2.5 m and over) are named `foliage` (`trees` in the `.json` counts them): a floor plan leaves
+their canopies out, and the 3D view draws them as before. The game names no trees, so r6-maps tells them by shape:
+leaves are at least 100 small separate cards, most of them turned away from every axis, filling one blob at least
+1.5 m every way. Built things line up with the axes, and scattered debris, decals, wall ivy and mats of grass do not
+fill a blob. 17 maps have trees by this rule; Villa's cypresses and umbrella pines and Clubhouse's oaks among them.
+
 The game makes the plaster of soft walls and the boards of breakable floors procedurally, so the level holds only
 their studs and joists. The bounds of every wall, floor and glass panel are in the glTF's
 `asset.extras.r6maps.panels` (`entity`, `shape`, `min`, `max`, in the replays' frame), so a viewer can draw their
@@ -111,7 +117,7 @@ cut by this id (r6-dissect's `cuts`), so the r6replay viewer sizes each cut as t
 
 `asset.extras.r6maps.format` (now 10) changes when the output changes in a way that needs a rebuild.
 
-To return to the replays' frame (metres, Z up), rotate by +90° about X: the viewer does this.
+To return to the replays' frame (metres, Z up), rotate by +90ﾂｰ about X: the viewer does this.
 
 `<Map>.json` lists the map, its archive, its world id (the replays' map id), counts, and for each breakable its
 entity, group, shape, piece count and bounds (`min`, `max` in the replays' frame).

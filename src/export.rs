@@ -8,6 +8,7 @@
 //!   breakable board floor, which the game makes when it plays: flat rectangles just over the tops of the joists
 //!   that stand on a plate, only where they stand (a plate runs under stairwells and shafts too, the joists do not);
 //! - `decor` for posters, signs and boards stuck flat on a soft wall: thin upright fixed parts inside its bounds;
+//! - `foliage` for trees and tall hedges (2.5 m and over), so a floor plan can leave out their canopies;
 //! - `breakable:<shape>`, each with the entity's id in `extras.entity` (the level-object id the replays use):
 //!   `wall` (soft walls), `railing` (banisters), `hatch`, `floor` (larger breakable floors), `window` (glass),
 //!   `decor` (paintings, posters, mirrors and screens hung on walls), `stairs` (breakable stair treads) and
@@ -24,8 +25,8 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::path::Path;
 
-/// The level format version: levels written by an older one should be rebuilt (the viewer level changed in 0.2; 11 leaves out hulls).
-pub const FORMAT: u32 = 11;
+/// The level format version: levels written by an older one should be rebuilt (the viewer level changed in 0.2; 11 leaves out hulls; 12 names trees `foliage`).
+pub const FORMAT: u32 = 12;
 pub const PROP_TRIANGLES: usize = 1500;
 pub const PROP_SIZE: f32 = 15.0;
 pub const PROP_BUDGET: usize = 600;
@@ -370,8 +371,112 @@ const CORE_MARGIN: f64 = 15.0;
 const HULL_EDGE: f64 = 8.0;
 const HULL_OVER: f64 = 15.0;
 const HULL_FACES: usize = 10;
+/// Trees: at least this tall (bushes and hedges under it stay) and no wider than this.
+const TREE_HEIGHT: f64 = 2.5;
+const TREE_WIDTH: f64 = 30.0;
 /// Merged meshes are cut into squares this wide, so the viewer can skip what is off screen.
 const CHUNK: f64 = 40.0;
+
+/// Whether a mesh is leaves: at least 100 separate pieces, most triangles in pieces of 8 or fewer (cards), most faces
+/// turned away from every axis, and the cards filling one blob (half-metre cells, each card filling the cells its box
+/// covers; the largest touching group holds 70 % of them), which scattered debris and rows of decals do not.
+fn foliage(pos: &[[f32; 3]], tris: &[[u32; 3]]) -> bool {
+    fn find(p: &mut [usize], x: usize) -> usize {
+        let mut r = x;
+        while p[r] != r {
+            r = p[r];
+        }
+        let mut y = x;
+        while p[y] != r {
+            let n = p[y];
+            p[y] = r;
+            y = n;
+        }
+        r
+    }
+    // pieces: triangles joined by shared corners (by position, as split vertices share none)
+    let mut parent: Vec<usize> = (0..pos.len()).collect();
+    let mut at: HashMap<[i32; 3], usize> = HashMap::new();
+    for (i, v) in pos.iter().enumerate() {
+        let j = *at.entry(v.map(|c| (c * 1000.0).round() as i32)).or_insert(i);
+        let (a, b) = (find(&mut parent, i), find(&mut parent, j));
+        parent[a] = b;
+    }
+    for t in tris {
+        let a = find(&mut parent, t[0] as usize);
+        for &o in &t[1..] {
+            let b = find(&mut parent, o as usize);
+            if a != b {
+                parent[b] = a;
+            }
+        }
+    }
+    let mut size: HashMap<usize, usize> = HashMap::new();
+    for t in tris {
+        *size.entry(find(&mut parent, t[0] as usize)).or_default() += 1;
+    }
+    if size.len() < 100 {
+        return false;
+    }
+    let cards: usize = size.values().filter(|&&n| n <= 8).sum();
+    let off = tris
+        .iter()
+        .filter(|t| {
+            let [a, b, c] = t.map(|i| pos[i as usize]);
+            let (u, v) = ([0, 1, 2].map(|k| b[k] - a[k]), [0, 1, 2].map(|k| c[k] - a[k]));
+            let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+            let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-12);
+            n.iter().all(|x| (x / l).abs() < 0.95)
+        })
+        .count();
+    let n = tris.len() as f32;
+    if (cards as f32) < 0.6 * n || (off as f32) < 0.6 * n {
+        return false;
+    }
+    // one blob
+    let mut cells: HashMap<[i32; 3], usize> = HashMap::new();
+    for t in tris {
+        let [a, b, c] = t.map(|i| pos[i as usize]);
+        let lo = [0, 1, 2].map(|k| (a[k].min(b[k]).min(c[k]) / 0.5).floor() as i32);
+        let hi = [0, 1, 2].map(|k| (a[k].max(b[k]).max(c[k]) / 0.5).floor() as i32);
+        if (0..3).any(|k| hi[k] - lo[k] > 8) {
+            continue;
+        }
+        for x in lo[0]..=hi[0] {
+            for y in lo[1]..=hi[1] {
+                for z in lo[2]..=hi[2] {
+                    let k = cells.len();
+                    cells.entry([x, y, z]).or_insert(k);
+                }
+            }
+        }
+    }
+    let mut cp: Vec<usize> = (0..cells.len()).collect();
+    for (c, &i) in &cells {
+        for d in [[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 0], [1, -1, 0], [1, 0, 1], [1, 0, -1], [0, 1, 1], [0, 1, -1]] {
+            if let Some(&j) = cells.get(&[c[0] + d[0], c[1] + d[1], c[2] + d[2]]) {
+                let (a, b) = (find(&mut cp, i), find(&mut cp, j));
+                cp[a] = b;
+            }
+        }
+    }
+    let mut groups: HashMap<usize, usize> = HashMap::new();
+    for i in 0..cp.len() {
+        *groups.entry(find(&mut cp, i)).or_default() += 1;
+    }
+    let biggest = groups.values().copied().max().unwrap_or(0);
+    // and the blob has a body: at least a metre and a half every way, and a tenth of its box filled (rows of floating cards and
+    // a flat mat of grass are not trees)
+    let (mut lo, mut hi) = ([i32::MAX; 3], [i32::MIN; 3]);
+    for c in cells.keys() {
+        for k in 0..3 {
+            lo[k] = lo[k].min(c[k]);
+            hi[k] = hi[k].max(c[k]);
+        }
+    }
+    let sides = [0, 1, 2].map(|k| (hi[k] - lo[k] + 1) as f32);
+    biggest as f32 >= 0.7 * cells.len() as f32 && sides.iter().all(|&n| n >= 3.0) && cells.len() as f32 >= 0.1 * sides.iter().product::<f32>()
+}
 
 struct Variant {
     ground: Option<usize>,
@@ -530,6 +635,27 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
     let before = items.len();
     items.retain(|it| it.p.group || !through.contains_key(&it.p.mesh));
     *counts.entry("skipped_hulls").or_default() += before - items.len();
+
+    // trees: their leaves are a cloud of small cards turned every way (built things line up with the axes), filling
+    // one blob (scattered debris and decals do not). Tall ones are named `foliage`, so a floor plan can leave out their
+    // canopies; bushes under `TREE_HEIGHT` stay what they were
+    let mut leafy: HashMap<u64, bool> = HashMap::new();
+    let mut trees = vec![false; items.len()];
+    for (i, it) in items.iter().enumerate() {
+        if it.p.group || it.plate || it.hi[2] - it.lo[2] < TREE_HEIGHT || (0..2).any(|k| it.hi[k] - it.lo[k] > TREE_WIDTH) {
+            continue;
+        }
+        let (pos, tris, _, _) = &meshes[&it.p.mesh];
+        trees[i] = *leafy.entry(it.p.mesh).or_insert_with(|| foliage(pos, tris));
+    }
+    if std::env::var("R6MAPS_STATS").is_ok() {
+        for (m, yes) in &leafy {
+            if *yes {
+                eprintln!("TREE {name} {m:x}: {} placements", items.iter().zip(&trees).filter(|(it, t)| **t && it.p.mesh == *m).count());
+            }
+        }
+    }
+    *counts.entry("trees").or_default() += trees.iter().filter(|t| **t).count();
 
     // each breakable's shape. A thin flat pane is glass (a skylight) when nothing is right under it, and otherwise a
     // rug or mat lying on the floor
@@ -755,6 +881,8 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
                 format!("breakable:{} ", shapes[&p.entity])
             } else if stuck[i] {
                 "decor ".to_string()
+            } else if trees[i] {
+                "foliage ".to_string()
             } else if it.plate {
                 "plate ".to_string()
             } else {
@@ -835,6 +963,8 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
             (format!("breakable:{}", shapes[&p.entity]), Some(json!({"entity": p.entity.to_string(), "mesh": format!("{:x}", p.mesh)})))
         } else if stuck[i] {
             ("decor".to_string(), None)
+        } else if trees[i] {
+            ("foliage".to_string(), Some(json!({"mesh": format!("{:x}", p.mesh)})))
         } else if it.plate {
             ("plate".to_string(), Some(json!({"entity": p.entity.to_string()})))
         } else {
@@ -879,7 +1009,7 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
         "frame": "replay frame (metres, z up); the .glb is glTF Y-up: (x, y, z) written as (x, z, -y)",
         "converter": {"name": "r6-maps", "version": env!("CARGO_PKG_VERSION"), "format": FORMAT},
         "placements": items.len(), "uniqueMeshes": variants.len().max(variants_len), "droppedSmall": dropped, "nodes": if light { "merged chunks" } else { "one per placement" }, "groundTriangles": ground_tris, "structureTriangles": structure_tris,
-        "skippedFar": counts.get("skipped_far").copied().unwrap_or(0), "skippedBroken": counts.get("skipped_broken").copied().unwrap_or(0), "skippedUntextured": counts.get("skipped_untextured").copied().unwrap_or(0), "skippedHulls": counts.get("skipped_hulls").copied().unwrap_or(0),
+        "skippedFar": counts.get("skipped_far").copied().unwrap_or(0), "skippedBroken": counts.get("skipped_broken").copied().unwrap_or(0), "skippedUntextured": counts.get("skipped_untextured").copied().unwrap_or(0), "skippedHulls": counts.get("skipped_hulls").copied().unwrap_or(0), "trees": counts.get("trees").copied().unwrap_or(0),
         "bytes": bytes, "seconds": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
         "breakables": list,
     });
