@@ -1,4 +1,4 @@
-﻿# r6-maps
+# r6-maps
 
 r6-maps builds Rainbow Six Siege map levels from **your own installation**, for the 3D view of the r6replay
 desktop app and of the [r6-dissect](https://github.com/nicktstewart/r6-dissect) viewer.
