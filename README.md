@@ -63,8 +63,10 @@ A map is named by its display name (`Border`, `"Calypso Casino"`) or its archive
   floats, the picture's layer (65535: none) and the paint in 5, 6 and 5 bits (sRGB; 0.73 leaves a picture as it is, so
   the colour is picture x paint x 2 in linear light). `COLOR_0` is the average colour under that paint, for viewers
   without the pictures and for everything over 35 m from the building; its alpha fades cut-out pictures. Materials
-  whose shader lays them over a surface (signs, cracks, leaves) have holes; grime is left out (`decalTriangles` in the
-  `.json`). See `src/skins.rs` and `src/colors.rs`.
+  that lie over a surface (signs, cracks) or are flagged as cut out (leaves, litter, fences) have holes, see-through ones
+  go with the windows, and grime is left out (`decalTriangles` in the `.json`). A part whose material has no picture at
+  all is not drawn. Models come with stand-in materials ("OVERRIDE ME PAPER") that each object swaps for its own;
+  r6-maps wears the object's. See `src/skins.rs` and `src/colors.rs`.
 - **Compact.** Positions are 16-bit (`KHR_mesh_quantization`, scaled by each node), indices too, so a merged mesh of
   more than 65,535 vertices is several nodes of the same name. A level is about 80 to 130 MB.
 
@@ -76,8 +78,9 @@ Node names start with the part:
 | Node name                                | Part                                                  |
 | ---------------------------------------- | ----------------------------------------------------- |
 | `ground`, `structure`                    | Faces split by their normal: walkable or not.         |
-| `plate ground`, `plate structure`        | The wide, untextured ground plates.                   |
-| `plate boards ground` | The boards of board floors: flat rectangles over the joists that stand on a plate. |
+| `plate boards ground` | Flat surfaces the game makes as it plays: breakable floors, carpets, ceilings. |
+| `sheet structure` | Upright ones: low walls beside stairs, skirting, plaster past its panel of studs. |
+| `decal structure` | Signs, cracks, paint and moss, 4 mm off the surface they lie on. |
 | `decor ground`, `decor structure` | Posters, signs and boards stuck flat on a soft wall: thin upright fixed parts at least 30 cm wide inside its bounds. They are not breakable and would hide its holes. |
 | `breakable:<shape>` (followed by ` ground` or ` structure`) | Breakables by shape: `wall`, `railing`, `hatch`, `floor`, `window`, `decor`, `stairs`, `object`. |
 
@@ -95,14 +98,17 @@ A breakable's shape comes from its bounds and its pieces:
 - `stairs` are objects over 1.5 m long and high whose pieces climb along them;
 - the rest are objects.
 
-Plates are untextured: the game does not draw them. A plate that joists stand over (at least 30 % of it, rising
-up to 35 cm above it, and starting at most 60 cm under its top, so stairs that end near it do not count) lies
-under a board floor, whose boards the game makes when it plays. r6-maps writes the boards as `plate boards`:
-flat rectangles 3 cm over the joists' most common top (Consulate 2F: plate 7.60 m, joists 7.75 m, boards
-7.78 m), only over the joists' triangles seen from above, on a 25 cm grid with gaps up to 1 m closed. Plates run
-under stairwells too, the joists do not, so stairwells stay open. The r6replay viewer draws the boards everywhere. The viewer shows other plates only under breakable
-floors and hatches, where they stand for the boards; elsewhere they are blockers (Villa has one over a stairwell). Other
-untextured parts are left out of the level (`skippedUntextured` in the `.json`): they are boxes in windows and
+Floors, carpets, ceilings and low walls that break have no mesh: the game makes them as it plays from a flat pattern
+of triangles, with its picture and paint, that the archives do hold (`src/plaster.rs`). From format 16 r6-maps draws
+those patterns themselves; before, it guessed the boards from the joists under them and missed many. The untextured
+plates under floors are not drawn. `asset.extras.r6maps.sheets` lists the patterns' ids, which replays name when they
+are cut, with the way each faces.
+
+Signs and cracks are flat meshes that the game projects on what lies behind them, so they run on over doorways and past
+corners. r6-maps cuts them to where a surface lies within 7 cm. One shader mixes two pictures for outdoor ground and worn
+walls, and also for stains: a part with another surface right behind it is a stain and is left out.
+
+Other untextured parts are left out of the level (`skippedUntextured` in the `.json`): they are boxes in windows and
 doorways, such as blockers and sound or light volumes, that the game does not draw either and that would cover
 the openings. Hulls the game does not draw are left out too (`skippedHulls`): huge shapes of big faces that
 reach far over the building and stand steep faces in its rooms. Fortress places one 140 m hull 59 times around
@@ -134,7 +140,7 @@ bullets how far around the hit fragments break (`fragments`), and how the hole b
 cut by this id (r6-dissect's `cuts`), so the r6replay viewer sizes each cut as the game does. The layout is in
 `src/destruction.rs`.
 
-`asset.extras.r6maps.format` (now 15) changes when the output changes in a way that needs a rebuild.
+`asset.extras.r6maps.format` (now 16) changes when the output changes in a way that needs a rebuild.
 
 To return to the replays' frame (metres, Z up), rotate by +90ﾂｰ about X: the viewer does this.
 

@@ -5,6 +5,8 @@
 //!           (one unit is a metre), f32 each; +834 its own paint, RGBA f32
 //! entity    u32 0xE75325AD, u64 material, then its paint on that material: RGBA f32, one for each layer (the first
 //!           is the one the walls and floors show)
+//!           u32 0xDA61FCA4, u64 material, u64 the one worn in its place
+//!           u32 0x050002DF, u32, 20 bytes, u64 material: one for each part of a breakable entity
 //! ```
 //!
 //! A material's shader (u64 at +16) says what its picture's alpha means: on walls and floors it is something else (how
@@ -32,27 +34,86 @@ pub const NONE: u16 = u16::MAX;
 const SURFACES: [u64; 3] = [0x8b5ccb684, 0x3bd13b9e, 0x8b5ccb66b];
 /// Shaders of grime: stains and dirt the game fades into the wall under them. Cut out at an edge they are only patches
 /// of another colour (Fortress's outer walls), so they are left out.
-const GRIME: [u64; 4] = [0x15552754dc, 0x62639341c1, 0x14bccbdb, 0x8b5ccb6a4];
+const GRIME: [u64; 3] = [0x15552754dc, 0x62639341c1, 0x8b5ccb6a4];
+/// Two pictures mixed by the vertices: outdoor ground and worn walls, but also stains that fade out over what is under
+/// them. Only their place tells which (export.rs).
+const BLEND: u64 = 0x14bccbdb;
 /// Light falling through a window (Fortress), which would stand in the room as solid planes. Left out like grime.
 const LIGHT: u64 = 0x1e972cca2d;
+/// The metal mesh plaster is laid on, round windows, doors and corners: under the plaster in the game.
+const LATH: u64 = 0x595f584;
+const GLASS: u64 = 0x523ba2bf;
+/// A photographer's colour chart, on a square the game places in most rooms and does not show (67 on Clubhouse).
+const CHART: u64 = 0x61fc74d2;
+/// Shaders of what is laid over a wall or floor: signs, paint, cracks, moss.
+const DECALS: [u64; 9] = [0x3f79acc4, 0x11b168e48, 0x157bf45621, 0x178e220d, 0x8b5ccb6a1, 0x155526d8f7, 0x157bf5a064, 0x155527545b, 0x33271bc2a];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Surface,
     /// Drawn only where its picture is: signs, cracks, moss, leaves, fences.
     Cutout,
+    /// The same, lying on a wall or floor.
+    Decal,
+    Glass,
     Grime,
+    /// A surface, or a stain when one lies right behind it.
+    Blend,
+    /// Never drawn by the game.
+    Hidden,
+}
+
+impl Kind {
+    pub fn cut(self) -> bool {
+        matches!(self, Kind::Cutout | Kind::Decal)
+    }
 }
 
 pub fn kind(lib: &Library, material: u64) -> Kind {
-    match lib.small.get(&material).and_then(|b| u64_at(b, forge::head(b).2 + 16)) {
-        Some(s) if GRIME.contains(&s) || s == LIGHT => Kind::Grime,
-        Some(s) if !SURFACES.contains(&s) => Kind::Cutout,
+    let Some(b) = lib.small.get(&material) else { return Kind::Surface };
+    if b.windows(8).any(|w| w == CHART.to_le_bytes()) {
+        return Kind::Hidden;
+    }
+    // after the shader: whether the picture's alpha cuts it out (+29), and whether it is see-through (+32)
+    let at = forge::head(b).2 + 24;
+    let flag = |o: usize| b.get(at + o).is_some_and(|v| *v == 1);
+    match u64_at(b, forge::head(b).2 + 16) {
+        _ if flag(32) => Kind::Glass,
+
+        Some(LIGHT | LATH) => Kind::Hidden,
+        Some(GLASS) => Kind::Glass,
+        Some(BLEND) => Kind::Blend,
+        Some(s) if GRIME.contains(&s) => Kind::Grime,
+        Some(s) if DECALS.contains(&s) => Kind::Decal,
+        Some(s) if !SURFACES.contains(&s) || flag(29) => Kind::Cutout,
         _ => Kind::Surface,
     }
 }
 
 const PAINT: u32 = 0xE75325AD;
+const SWAP: u32 = 0xDA61FCA4;
+const PART: u32 = 0x050002DF;
+
+fn tagged(entity: &[u8], tag: u32) -> impl Iterator<Item = usize> {
+    let tag = tag.to_le_bytes();
+    let mut o = 80;
+    std::iter::from_fn(move || {
+        let i = entity.get(o..)?.windows(4).position(|w| w == tag)?;
+        o += i + 4;
+        Some(o)
+    })
+}
+
+/// The materials an entity wears in place of its model's. Models come with stand-ins ("OVERRIDE ME PAPER") for some.
+pub fn swaps(entity: &[u8]) -> HashMap<u64, u64> {
+    tagged(entity, SWAP).filter_map(|o| Some((u64_at(entity, o)?, u64_at(entity, o + 8)?))).collect()
+}
+
+/// The materials of a breakable entity's parts, after its swaps; empty for others. Its model may name more, which the
+/// game does not draw.
+pub fn parts(entity: &[u8]) -> std::collections::HashSet<u64> {
+    tagged(entity, PART).filter_map(|o| u64_at(entity, o + 24)).filter(|m| *m != 0).collect()
+}
 
 fn rgba(b: &[u8], o: usize) -> Option<Rgb> {
     let v = [0, 1, 2, 3].map(|k| f32_at(b, o + 4 * k).unwrap_or(f32::NAN));
@@ -347,15 +408,16 @@ pub struct Skins<'a> {
 }
 
 impl<'a> Skins<'a> {
-    pub fn new(lib: &'a Library, materials: impl Iterator<Item = u64>) -> Skins<'a> {
+    /// `materials`: each with whether it is worn by a whole surface whatever its shader (the game's own floors and plaster).
+    pub fn new(lib: &'a Library, materials: impl Iterator<Item = (u64, bool)>) -> Skins<'a> {
         let textures = lib.ids_of(&[index::TEXTURE]);
-        let mut ms: Vec<u64> = materials.collect();
+        let mut ms: Vec<(u64, bool)> = materials.collect();
         ms.sort();
         ms.dedup();
         // masks and unreadable pictures are not in `colors`
-        let slots: HashMap<u64, Slot0> = ms.iter().filter(|m| lib.colors.contains_key(m)).filter_map(|m| Some((*m, colors::slot0(lib, *m, &textures)?))).collect();
+        let slots: HashMap<u64, Slot0> = ms.iter().map(|m| m.0).filter(|m| lib.colors.contains_key(m)).filter_map(|m| Some((m, colors::slot0(lib, m, &textures)?))).collect();
         let by: HashMap<u64, Slot0> = slots.values().map(|s| (s.pixels, *s)).collect();
-        let mut want: Vec<(u64, bool)> = slots.iter().map(|(m, s)| (s.pixels, kind(lib, *m) == Kind::Cutout)).collect();
+        let mut want: Vec<(u64, bool)> = ms.iter().filter_map(|(m, whole)| Some((slots.get(m)?.pixels, !whole && kind(lib, *m).cut()))).collect();
         want.sort();
         want.dedup();
         let (layers, blob) = pictures(lib, &want, &by);
@@ -367,9 +429,18 @@ impl<'a> Skins<'a> {
     }
 
     pub fn of(&self, material: u64, paint: Option<Rgb>) -> Option<Skin> {
+        self.worn(material, paint, false)
+    }
+
+    /// What a whole surface wears: its picture has no holes, whatever its shader.
+    pub fn whole(&self, material: u64, paint: Option<Rgb>) -> Option<Skin> {
+        self.worn(material, paint, true)
+    }
+
+    fn worn(&self, material: u64, paint: Option<Rgb>, whole: bool) -> Option<Skin> {
         let look = self.lib.colors.get(&material)?;
         let paint = paint.unwrap_or_else(|| own_paint(self.lib, material));
-        let cutout = kind(self.lib, material) == Kind::Cutout;
+        let cutout = !whole && kind(self.lib, material).cut();
         let layer = self.slots.get(&material).and_then(|s| self.layers.get(&(s.pixels, cutout))).copied().unwrap_or(NONE);
         Some(Skin { layer, paint, rgb: painted(look.rgb, paint), repeats: repeats(self.lib, material), cutout })
     }

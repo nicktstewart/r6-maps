@@ -4,9 +4,9 @@
 //! nothing is mirrored. Nodes are named for what they are:
 //!
 //! - `ground` (faces pointing up: floors, stairs, roofs) and `structure` (walls and everything else);
-//! - `plate` for the wide untextured ground plates that run under the buildings, and `plate boards` for the boards of a
-//!   breakable board floor, which the game makes when it plays: flat rectangles just over the tops of the joists
-//!   that stand on a plate, only where they stand (a plate runs under stairwells and shafts too, the joists do not);
+//! - `plate boards` for the flat surfaces the game makes when it plays: breakable floors, carpets and ceilings; `sheet`
+//!   for the others (low walls beside stairs, skirting, plaster past its panel of studs), see plaster.rs;
+//! - `decal` for what is painted or stuck on a surface: signs, cracks, moss. Only where something lies behind it;
 //! - `decor` for posters, signs and boards stuck flat on a soft wall: thin upright fixed parts inside its bounds;
 //! - `foliage` for trees and tall hedges (2.5 m and over), so a floor plan can leave out their canopies;
 //! - `breakable:<shape>`, each with the entity's id in `extras.entity` (the level-object id the replays use):
@@ -29,8 +29,8 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::path::Path;
 
-/// The level format version: levels written by an older one should be rebuilt (the viewer level changed in 0.2; 11 leaves out hulls; 12 names trees `foliage`; 13 has the materials' colours, and stores positions and indices in 16 bits; 14 has soft walls' plaster: its height and ids).
-pub const FORMAT: u32 = 15;
+/// The level format version: levels written by an older one should be rebuilt (the viewer level changed in 0.2; 11 leaves out hulls; 12 names trees `foliage`; 13 has the materials' colours, and stores positions and indices in 16 bits; 14 has soft walls' plaster: its height and ids; 15 has the game's pictures; 16 draws the game's own floors, ceilings and low walls, and each object's own materials).
+pub const FORMAT: u32 = 16;
 /// What a surface without a known colour gets.
 const PLAIN: Rgb = [150, 152, 156];
 /// The group of every hatch.
@@ -42,104 +42,6 @@ pub const PROP_SIZE: f32 = 15.0;
 pub const PROP_BUDGET: usize = 600;
 pub const VOLUME: f64 = 20.0;
 pub const GROUND: f32 = 0.7;
-/// How far above a plate the joists of a board floor reach (Consulate 2F: plate 7.60 m, joist tops 7.75 m), and
-/// how far over their tops the boards are drawn.
-const BOARDS_REACH: f64 = 0.35;
-const BOARDS_OVER: f64 = 0.03;
-/// How far under the plate's top joists start at most.
-const BOARDS_DEPTH: f64 = 0.6;
-/// The share of a plate the joists must stand over.
-const BOARDS_COVER: f64 = 0.3;
-/// The grid the boards are laid out on, and the gaps between joists they close (a stairwell, 2 m and more, stays open).
-const BOARDS_CELL: f64 = 0.25;
-const BOARDS_GAP: usize = 2;
-
-/// boards lays a board floor over the joists, given as triangles seen from above (x, y): the cells of the plate
-/// they cover, with gaps of up to twice BOARDS_GAP cells closed, as rectangles.
-fn boards(plo: [f64; 2], phi: [f64; 2], feet: &[[[f64; 2]; 3]]) -> Vec<[f64; 4]> {
-    let w = (((phi[0] - plo[0]) / BOARDS_CELL).ceil() as usize).max(1);
-    let h = (((phi[1] - plo[1]) / BOARDS_CELL).ceil() as usize).max(1);
-    let mut on = vec![false; w * h];
-    for t in feet {
-        // points over the triangle no further apart than half a cell
-        let edge = (0..3).map(|k| { let (a, b) = (t[k], t[(k + 1) % 3]); (a[0] - b[0]).hypot(a[1] - b[1]) }).fold(0.0, f64::max);
-        let n = ((edge / (BOARDS_CELL / 2.0)).ceil() as usize).clamp(1, 400);
-        for i in 0..=n {
-            for j in 0..=n - i {
-                let (u, v) = (i as f64 / n as f64, j as f64 / n as f64);
-                let q = [0, 1].map(|c| t[0][c] + u * (t[1][c] - t[0][c]) + v * (t[2][c] - t[0][c]));
-                let (x, y) = ((q[0] - plo[0]) / BOARDS_CELL, (q[1] - plo[1]) / BOARDS_CELL);
-                if x >= 0.0 && y >= 0.0 && (x as usize) < w && (y as usize) < h {
-                    on[y as usize * w + x as usize] = true;
-                }
-            }
-        }
-    }
-    // closing: grow by the gap, then shrink by it (outside the plate counts as covered when shrinking, so the
-    // edges stay)
-    let r = BOARDS_GAP as isize;
-    let grow = |src: &Vec<bool>, val: bool| -> Vec<bool> {
-        (0..w * h)
-            .map(|i| {
-                let (x, y) = ((i % w) as isize, (i / w) as isize);
-                let hit = (-r..=r).any(|dy| {
-                    (-r..=r).any(|dx| {
-                        let (nx, ny) = (x + dx, y + dy);
-                        if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
-                            src[ny as usize * w + nx as usize] == val
-                        } else {
-                            !val
-                        }
-                    })
-                });
-                if val { hit } else { !hit }
-            })
-            .collect()
-    };
-    let on = grow(&grow(&on, true), false);
-    // rectangles: runs along x, merged with the same run in the row before
-    let mut out: Vec<[f64; 4]> = Vec::new();
-    let mut open: HashMap<(usize, usize), usize> = HashMap::new();
-    for y in 0..h {
-        let mut next = HashMap::new();
-        let mut x = 0;
-        while x < w {
-            if !on[y * w + x] {
-                x += 1;
-                continue;
-            }
-            let s = x;
-            while x < w && on[y * w + x] {
-                x += 1;
-            }
-            let top = (plo[1] + (y + 1) as f64 * BOARDS_CELL).min(phi[1]);
-            let at = if let Some(&at) = open.get(&(s, x)) {
-                out[at][3] = top;
-                at
-            } else {
-                out.push([plo[0] + s as f64 * BOARDS_CELL, plo[1] + y as f64 * BOARDS_CELL, (plo[0] + x as f64 * BOARDS_CELL).min(phi[0]), top]);
-                out.len() - 1
-            };
-            next.insert((s, x), at);
-        }
-        open = next;
-    }
-    out
-}
-
-/// board_mesh: the rectangles as upward faces at height z, in glTF's frame.
-fn board_mesh(rects: &[[f64; 4]], z: f64) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
-    let (mut pos, mut tris) = (Vec::new(), Vec::new());
-    for r in rects {
-        let b = pos.len() as u32;
-        for (x, y) in [(r[0], r[1]), (r[2], r[1]), (r[2], r[3]), (r[0], r[3])] {
-            pos.push([x as f32, z as f32, -y as f32]);
-        }
-        tris.push([b, b + 1, b + 2]);
-        tris.push([b, b + 2, b + 3]);
-    }
-    (pos, tris)
-}
 pub const REACH: f64 = 600.0;
 /// glTF (Y up) from the replays' frame: (x, y, z) -> (x, z, -y).
 const C: Mat4 = [[1., 0., 0., 0.], [0., 0., 1., 0.], [0., -1., 0., 0.], [0., 0., 0., 1.]];
@@ -496,6 +398,192 @@ fn foliage(pos: &[[f32; 3]], tris: &[[u32; 3]]) -> bool {
     biggest as f32 >= 0.7 * cells.len() as f32 && sides.iter().all(|&n| n >= 3.0) && cells.len() as f32 >= 0.1 * sides.iter().product::<f32>()
 }
 
+type Chunk = (Vec<[f32; 3]>, Vec<Wear>, Vec<[u32; 3]>);
+
+/// A corner of a triangle in the level's own frame (Y up), and its place on its picture in metres.
+#[derive(Clone, Copy)]
+struct Corner {
+    at: [f32; 3],
+    uv: [f32; 2],
+    fade: f32,
+}
+
+/// What one mesh lays over the surfaces behind it.
+struct Laid {
+    square: (i64, i64),
+    /// Its node's name.
+    part: String,
+    /// Two pictures mixed: drawn as a surface unless one is behind it already.
+    mixed: bool,
+    tris: Vec<([Corner; 3], Skin)>,
+}
+
+fn push(c: &mut Chunk, t: &[Corner; 3], skin: &Skin) {
+    let b = c.0.len() as u32;
+    for v in t {
+        c.0.push(v.at);
+        c.1.push(Wear::at(skin, v.uv.map(skins::half), v.fade as u8));
+    }
+    c.2.push([b, b + 1, b + 2]);
+}
+
+fn cross(t: &[Corner; 3]) -> [f32; 3] {
+    let (u, v) = ([0, 1, 2].map(|k| t[1].at[k] - t[0].at[k]), [0, 1, 2].map(|k| t[2].at[k] - t[0].at[k]));
+    [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+}
+
+fn area(t: &[Corner; 3]) -> f32 {
+    cross(t).iter().map(|x| x * x).sum::<f32>().sqrt() / 2.0
+}
+
+fn normal(t: &[Corner; 3]) -> [f32; 3] {
+    let n = cross(t);
+    let l = n.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
+    n.map(|x| x / l)
+}
+
+/// Points over a triangle, a little in from its edges.
+fn samples(t: &[Corner; 3]) -> [[f32; 3]; 7] {
+    const W: [[f32; 3]; 7] = [[0.9, 0.05, 0.05], [0.05, 0.9, 0.05], [0.05, 0.05, 0.9], [0.48, 0.48, 0.04], [0.48, 0.04, 0.48], [0.04, 0.48, 0.48], [0.34, 0.33, 0.33]];
+    W.map(|w| [0, 1, 2].map(|k| (0..3).map(|i| w[i] * t[i].at[k]).sum()))
+}
+
+/// The parts of a triangle to keep: cut in four until it is all in, all out, or its longest edge is under `least`
+/// metres (then it stays).
+fn split_until(t: [Corner; 3], least: f32, keep: &dyn Fn(&[Corner; 3]) -> bool, drop: &dyn Fn(&[Corner; 3]) -> bool) -> Vec<[Corner; 3]> {
+    let long = (0..3).map(|k| (0..3).map(|c| (t[k].at[c] - t[(k + 1) % 3].at[c]).powi(2)).sum::<f32>().sqrt()).fold(0.0, f32::max);
+    // (a large triangle's points are far apart: look closer before deciding)
+    if long < 0.6 || long.is_nan() {
+        if keep(&t) {
+            return vec![t];
+        }
+        if drop(&t) {
+            return vec![];
+        }
+        if long < least {
+            return vec![t];
+        }
+    }
+    let mid = |a: Corner, b: Corner| Corner { at: [0, 1, 2].map(|k| (a.at[k] + b.at[k]) / 2.0), uv: [0, 1].map(|k| (a.uv[k] + b.uv[k]) / 2.0), fade: (a.fade + b.fade) / 2.0 };
+    let (p, q, r) = (mid(t[0], t[1]), mid(t[1], t[2]), mid(t[2], t[0]));
+    let four: Vec<_> = [[t[0], p, r], [p, t[1], q], [r, q, t[2]], [p, q, r]].into_iter().map(|c| split_until(c, least, keep, drop)).collect();
+    // nothing cut away: the triangle as it was
+    if four.iter().all(|f| f.len() == 1) {
+        return vec![t];
+    }
+    four.into_iter().flatten().collect()
+}
+
+/// The surfaces near what is laid over them, by half-metre cells.
+struct Behind {
+    tris: Vec<[[f32; 3]; 3]>,
+    cells: HashMap<[i32; 3], Vec<u32>>,
+}
+
+impl Behind {
+    const CELL: f32 = 0.5;
+    const NEAR: f32 = 0.07;
+
+    fn new<'a, 'b>(laid: impl Iterator<Item = &'b Laid>, chunks: impl Iterator<Item = &'a Chunk>, walls: &[([f64; 3], [f64; 3])]) -> Behind {
+        let cell = |v: f32| (v / Self::CELL).floor() as i32;
+        let mut b = Behind { tris: vec![], cells: HashMap::new() };
+        for (t, mixed) in laid.flat_map(|l| l.tris.iter().map(|t| (&t.0, l.mixed))) {
+            if mixed {
+                // never cut up: only looked up at these points
+                for p in samples(t) {
+                    b.cells.entry(p.map(cell)).or_default();
+                }
+                continue;
+            }
+            let lo = [0, 1, 2].map(|k| cell(t.iter().map(|c| c.at[k]).fold(f32::INFINITY, f32::min)));
+            let hi = [0, 1, 2].map(|k| cell(t.iter().map(|c| c.at[k]).fold(f32::NEG_INFINITY, f32::max)));
+            if (0..3).any(|k| hi[k] - lo[k] > 60) {
+                continue;
+            }
+            for x in lo[0]..=hi[0] {
+                for y in lo[1]..=hi[1] {
+                    for z in lo[2]..=hi[2] {
+                        b.cells.entry([x, y, z]).or_default();
+                    }
+                }
+            }
+        }
+        for c in chunks {
+            for t in &c.2 {
+                b.add(t.map(|i| c.0[i as usize]));
+            }
+        }
+        // soft walls' plaster, which the viewer draws round each panel
+        for (lo, hi) in walls {
+            let k = if hi[0] - lo[0] < hi[1] - lo[1] { 0 } else { 1 };
+            for side in [lo[k] - 0.01, hi[k] + 0.01] {
+                let p = |a: f64, z: f64| { let (x, y) = if k == 0 { (side, a) } else { (a, side) }; [x as f32, z as f32, -y as f32] };
+                let (a0, a1, z0, z1) = (lo[1 - k], hi[1 - k], lo[2], hi[2]);
+                b.add([p(a0, z0), p(a1, z0), p(a1, z1)]);
+                b.add([p(a0, z0), p(a1, z1), p(a0, z1)]);
+            }
+        }
+        b
+    }
+
+    fn add(&mut self, t: [[f32; 3]; 3]) {
+        let lo = [0, 1, 2].map(|k| ((t.iter().map(|c| c[k]).fold(f32::INFINITY, f32::min) - Self::NEAR) / Self::CELL).floor() as i32);
+        let hi = [0, 1, 2].map(|k| ((t.iter().map(|c| c[k]).fold(f32::NEG_INFINITY, f32::max) + Self::NEAR) / Self::CELL).floor() as i32);
+        let n = self.tris.len() as u32;
+        let count: usize = (0..3).map(|k| (hi[k] - lo[k] + 1).max(0) as usize).product();
+        let mut any = false;
+        if count > self.cells.len() {
+            for (c, l) in self.cells.iter_mut() {
+                if (0..3).all(|k| c[k] >= lo[k] && c[k] <= hi[k]) {
+                    l.push(n);
+                    any = true;
+                }
+            }
+        } else {
+            for x in lo[0]..=hi[0] {
+                for y in lo[1]..=hi[1] {
+                    for z in lo[2]..=hi[2] {
+                        if let Some(l) = self.cells.get_mut(&[x, y, z]) {
+                            l.push(n);
+                            any = true;
+                        }
+                    }
+                }
+            }
+        }
+        if any {
+            self.tris.push(t);
+        }
+    }
+
+    /// Whether a surface facing along `n` lies within `NEAR` of `p`, straight behind or before it.
+    fn any(&self, p: [f32; 3], n: [f32; 3]) -> bool {
+        let Some(l) = self.cells.get(&p.map(|v| (v / Self::CELL).floor() as i32)) else { return false };
+        l.iter().any(|&i| {
+            let t = &self.tris[i as usize];
+            let c = t.map(|at| Corner { at, uv: [0.0; 2], fade: 0.0 });
+            let m = normal(&c);
+            let dot = |a: [f32; 3], b: [f32; 3]| (0..3).map(|k| a[k] * b[k]).sum::<f32>();
+            let along = dot(m, n);
+            if along.abs() < 0.7 {
+                return false;
+            }
+            let d = dot([0, 1, 2].map(|k| t[0][k] - p[k]), m) / along;
+            if d.abs() > Self::NEAR {
+                return false;
+            }
+            let q = [0, 1, 2].map(|k| p[k] + n[k] * d);
+            // inside, or within 2 mm of an edge
+            (0..3).all(|e| {
+                let (a, b) = (t[e], t[(e + 1) % 3]);
+                let (u, v) = ([0, 1, 2].map(|k| b[k] - a[k]), [0, 1, 2].map(|k| q[k] - a[k]));
+                let x = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+                dot(x, m) >= -0.002 * dot(u, u).sqrt()
+            })
+        })
+    }
+}
+
 struct Variant {
     ground: Option<usize>,
     structure: Option<usize>,
@@ -785,53 +873,6 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
             (*e, shape)
         })
         .collect();
-    // plates with joists standing on them: breakable board floors, laid just over the joists' tops where they stand
-    let floors: Vec<Option<(f64, Vec<[f64; 4]>)>> = items
-        .iter()
-        .map(|it| {
-            if !it.plate || it.hi[2] - it.lo[2] > 0.3 {
-                return None;
-            }
-            let top = it.hi[2];
-            let area = (0..2).map(|k| (it.hi[k] - it.lo[k]).max(0.01)).product::<f64>();
-            let mut tops: Vec<(f64, f64, usize)> = Vec::new(); // (how far over the plate, area over it, which item)
-            for (oi, o) in items.iter().enumerate() {
-                // joists start just under the plate's top; stairs and walls that end near it start far below
-                if o.plate || o.p.group || o.lo[2] >= top - 0.02 || o.lo[2] < top - BOARDS_DEPTH || o.hi[2] <= top + 0.02 || o.hi[2] > top + BOARDS_REACH {
-                    continue;
-                }
-                let over = (0..2).map(|k| (o.hi[k].min(it.hi[k]) - o.lo[k].max(it.lo[k])).max(0.0)).product::<f64>();
-                let own = (0..2).map(|k| (o.hi[k] - o.lo[k]).max(0.01)).product::<f64>();
-                if over >= 0.5 * own {
-                    tops.push((o.hi[2] - top, over, oi));
-                }
-            }
-            if std::env::var("R6MAPS_BOARDS").is_ok() && !tops.is_empty() {
-                eprintln!("BOARDS plate {:?}-{:?} parts {} cover {:.2}", it.lo.map(|v| v.round()), it.hi.map(|v| (v * 100.0).round() / 100.0), tops.len(), tops.iter().map(|t| t.1).sum::<f64>() / area);
-            }
-            // joists stand over much of a board floor's plate; a curb or a step on a ground plate does not
-            if tops.iter().map(|t| t.1).sum::<f64>() < BOARDS_COVER * area {
-                return None;
-            }
-            // the joists' top: where most of what stands on the plate ends
-            tops.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let half = tops.iter().map(|t| t.1).sum::<f64>() / 2.0;
-            let mut acc = 0.0;
-            let reach = tops.iter().find(|t| { acc += t.1; acc >= half }).map(|t| t.0).unwrap_or(0.0);
-            // where the joists are: their triangles seen from above (a joist assembly is often one mesh over a
-            // whole floor, so its bounds say nothing)
-            let mut feet: Vec<[[f64; 2]; 3]> = Vec::new();
-            for t in &tops {
-                let o = &items[t.2];
-                let Some((pos, tris, _, _)) = meshes.get(&o.p.mesh) else { continue };
-                let m = &o.p.matrix;
-                let at = |v: [f32; 3]| [0, 1].map(|c| (0..3).map(|k| v[k] as f64 * m[k][c]).sum::<f64>() + m[3][c]);
-                feet.extend(tris.iter().map(|tr| tr.map(|i| at(pos[i as usize]))));
-            }
-            Some((top + reach + BOARDS_OVER, boards([it.lo[0], it.lo[1]], [it.hi[0], it.hi[1]], &feet)))
-        })
-        .collect();
-
     // posters, signs and boards stuck flat on a soft wall: thin upright fixed parts inside a wall panel's bounds
     // (with 15 cm either side). They are not breakable, so they would hide the wall's holes
     let walls: Vec<([f64; 3], [f64; 3])> = breakables.iter().filter(|(e, _)| shapes[*e] == "wall").map(|(_, b)| (b.0, b.1)).collect();
@@ -863,9 +904,19 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
 
     // what everything wears: the pictures of the materials placed in this map, and of its plaster and boards
     let faces = plaster::faces(lib, key);
+    let sheets = plaster::sheets(lib, key);
+    // each entity's paint, the materials it wears in place of its model's, and the ones its parts wear
+    type Dress = (HashMap<u64, Rgb>, HashMap<u64, u64>, std::collections::HashSet<u64>);
+    let dress: HashMap<u64, Dress> = lib.maps.get(key).map(|m| m.entities.iter().map(|(id, b)| (*id, (skins::paints(b), skins::swaps(b), skins::parts(b)))).filter(|(_, d)| !d.0.is_empty() || !d.1.is_empty() || !d.2.is_empty()).collect()).unwrap_or_default();
+    // the material a part shows, and its paint; None: a part the game does not draw
+    let dressed = |entity: u64, m: u64| -> Option<(u64, Option<Rgb>)> {
+        let Some((paints, swaps, parts)) = dress.get(&entity) else { return Some((m, None)) };
+        let to = swaps.get(&m).copied().unwrap_or(m);
+        (parts.is_empty() || parts.contains(&to)).then(|| (to, paints.get(&to).or(paints.get(&m)).copied()))
+    };
     let worn_by: HashMap<(u64, u64), Vec<u64>> = items.iter().map(|it| (it.p.via, it.p.mesh)).collect::<std::collections::HashSet<_>>().into_iter().map(|k| (k, level::materials(lib, k.0, k.1, &mats))).collect();
-    let skins = Skins::new(lib, if light { worn_by.values().flatten().copied().chain(faces.iter().filter_map(|f| Some(f.material?.0))).collect::<Vec<_>>() } else { vec![] }.into_iter());
-    let face_skin = |f: &plaster::Face| f.material.and_then(|(m, p)| skins.of(m, p));
+    let skins = Skins::new(lib, if light { worn_by.values().flatten().copied().chain(dress.values().flat_map(|d| d.1.values().copied())).map(|m| (m, false)).chain(faces.iter().filter_map(|f| Some((f.material?.0, true)))).chain(sheets.iter().map(|s| (s.material, true))).collect::<Vec<_>>() } else { vec![] }.into_iter());
+    let face_skin = |f: &plaster::Face| f.material.and_then(|(m, p)| skins.whole(m, p));
     // the floor over (x, y) whose boards lie at most `reach` from height z: the smallest outline there (a room's inside
     // a hall's bounds), or with `near` the closest one
     let level_faces = |z: f64, reach: f64| faces.iter().filter(move |f| f.hi[2] - f.lo[2] < 0.05 && (f.lo[2] - z).abs() < reach);
@@ -899,12 +950,11 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
         ];
         // a triangle: its corners, the part of the mesh it is in, and the mesh's vertices its corners came from
         type Part = (Vec<[f32; 3]>, Vec<[u32; 7]>);
-        type Chunk = (Vec<[f32; 3]>, Vec<Wear>, Vec<[u32; 3]>);
-        let paints: HashMap<u64, HashMap<u64, Rgb>> = lib.maps.get(key).map(|m| m.entities.iter().map(|(id, b)| (*id, skins::paints(b))).filter(|x| !x.1.is_empty()).collect()).unwrap_or_default();
-        // parts with a material and no picture at all are not drawn by the game: blockers, sound and light volumes
-        let mut bare: HashMap<u64, bool> = HashMap::new();
+        let mut kinds: HashMap<u64, skins::Kind> = HashMap::new();
+        let mut unseen: HashMap<u64, (usize, f64)> = HashMap::new();
         let mut hidden = 0usize;
         let mut decals = 0usize;
+        let mut laid: Vec<Laid> = Vec::new();
         let mut cache: HashMap<(u64, [i32; 3], bool, usize), [Part; 2]> = HashMap::new();
         let mut chunks: HashMap<(String, i64, i64), Chunk> = HashMap::new();
         for (i, it) in items.iter().enumerate() {
@@ -915,7 +965,8 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
             let tier = if d <= 0.0 { 0 } else { TIERS.iter().position(|t| d <= t.0).unwrap_or(3) };
             let (_, cell, min_size) = TIERS[tier];
             let size = (0..3).map(|k| (it.hi[k] - it.lo[k]).powi(2)).sum::<f64>().sqrt();
-            if size < min_size {
+            // the untextured plates under floors: the game's own floors are drawn instead
+            if size < min_size || it.plate {
                 dropped += 1;
                 continue;
             }
@@ -930,32 +981,6 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
                 let (pos, tris) = if it.light && tris.len() > PROP_BUDGET { simplify(&pos, &tris) } else { (pos, tris) };
                 split(&pos, &tris, it.up)
             });
-            if let Some((z, rects)) = &floors[i] {
-                let (sx, sz) = ((it.lo[0] + it.hi[0]) / 2.0, -(it.lo[1] + it.hi[1]) / 2.0);
-                let c = chunks.entry(("plate boards ground".to_string(), (sx / CHUNK).floor() as i64, (sz / CHUNK).floor() as i64)).or_default();
-                // one rectangle can lie under several rooms: cut along their floors' edges
-                let mut pieces = Vec::new();
-                for r in rects {
-                    let cuts = |k: usize| {
-                        let mut v = vec![r[k], r[k + 2]];
-                        v.extend(level_faces(*z, 0.25).flat_map(|f| [f.lo[k], f.hi[k]]).filter(|c| *c > r[k] + 0.02 && *c < r[k + 2] - 0.02));
-                        v.sort_by(f64::total_cmp);
-                        v.dedup_by(|a, b| (*a - *b).abs() < 0.02);
-                        v
-                    };
-                    let (xs, ys) = (cuts(0), cuts(1));
-                    pieces.extend(xs.windows(2).flat_map(|x| ys.windows(2).map(move |y| [x[0], y[0], x[1], y[1]])));
-                }
-                for r in &pieces {
-                    let (bp, bt) = board_mesh(std::slice::from_ref(r), *z);
-                    let base = c.0.len() as u32;
-                    let skin = floor_at((r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0, *z, 0.25, true);
-                    c.1.extend(bp.iter().map(|v| skin.map(|k| Wear::flat(&k, v[0], v[2])).unwrap_or(Wear::plain([134, 112, 88])))); // wood
-                    c.0.extend(bp);
-                    c.2.extend(bt.iter().map(|t| t.map(|i| i + base)));
-                    ground_tris += bt.len();
-                }
-            }
             let kind = if p.group {
                 format!("breakable:{} ", shapes[&p.entity])
             } else if stuck[i] {
@@ -967,30 +992,33 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
             } else {
                 String::new()
             };
-            // what each part of the mesh wears; None: not drawn
-            let worn: Vec<Option<Skin>> = {
+            // what each part of the mesh wears, and how it lies; None: not drawn
+            let worn: Vec<Option<(Skin, skins::Kind)>> = {
                 let ms = &worn_by[&(p.via, p.mesh)];
-                let paint = paints.get(&p.entity);
-                let plain = |rgb: Rgb| Some(Skin { layer: skins::NONE, paint: skins::NEUTRAL, rgb, repeats: [1.0; 2], cutout: false });
-                let mut of = |i: usize| {
-                    let Some(m) = ms.get(i) else { return plain(PLAIN) };
-                    if !it.plate && !kind.starts_with("breakable:window") && *bare.entry(*m).or_insert_with(|| lib.small.get(m).is_some_and(|b| level::refs(b, &textures, 0).is_empty())) {
+                let faded = fades[&p.mesh].iter().any(|f| *f < 255);
+                let mut of = |part: usize| {
+                    let (m, own) = dressed(p.entity, *ms.get(part)?)?;
+                    let how = *kinds.entry(m).or_insert_with(|| skins::kind(lib, m));
+                    if how == skins::Kind::Hidden || !trees[i] && (how == skins::Kind::Grime || faded && how == skins::Kind::Blend && tier > 0 && size < 4.0) {
+                        decals += 1;
+                        return None;
+                    }
+                    let glass = how == skins::Kind::Glass || kind.starts_with("breakable:window");
+                    let s = skins.of(m, own); // (one colour for a picture too small to need drawing)
+                    // what has no picture the game does not draw either: blockers, sound and light volumes
+                    let Some(s) = s.or(glass.then_some(Skin { layer: skins::NONE, paint: skins::NEUTRAL, rgb: PLAIN, repeats: [1.0; 2], cutout: false })) else {
                         hidden += 1;
+                        let u = unseen.entry(m).or_default();
+                        *u = (u.0 + 1, u.1.max(size));
                         return None;
-                    }
-                    let own = paint.and_then(|p| p.get(m)).copied();
-                    // (before anything else: these need not have a picture)
-                    if !trees[i] && skins::kind(lib, *m) == skins::Kind::Grime {
-                        decals += 1;
-                        return None;
-                    }
-                    let Some(s) = skins.of(*m, own) else { return plain(own.filter(|c| *c != skins::NEUTRAL).unwrap_or(PLAIN)) };
+                    };
                     // overlays too far away for their picture, whose average would be a solid patch
-                    if !trees[i] && s.cutout && lib.colors[m].alpha < DECAL_ALPHA && (tier > 0 || s.layer == skins::NONE) {
+                    if !trees[i] && s.cutout && lib.colors[&m].alpha < DECAL_ALPHA && tier > 0 {
                         decals += 1;
                         return None;
                     }
-                    Some(s)
+                    // (a picture without holes covers its surface: trim, not a decal)
+                    Some((s, if how == skins::Kind::Decal && lib.colors[&m].alpha > 250 { skins::Kind::Cutout } else if how == skins::Kind::Blend && (!faded || tier > 0 || trees[i]) { skins::Kind::Surface } else { how }))
                 };
                 match subs.get(&p.mesh) {
                     Some(s) => s.iter().map(|x| of(x.1 as usize)).collect(),
@@ -1008,12 +1036,35 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
                     .map(|v| [0, 1, 2].map(|r| (m[r][0] * v[0] as f64 + m[r][1] * v[1] as f64 + m[r][2] * v[2] as f64 + m[r][3]) as f32))
                     .collect();
                 let (sx, sz) = ((it.lo[0] + it.hi[0]) / 2.0, -(it.lo[1] + it.hi[1]) / 2.0);
-                let key = (format!("{kind}{}", if k == 0 { "ground" } else { "structure" }), (sx / CHUNK).floor() as i64, (sz / CHUNK).floor() as i64);
-                let c = chunks.entry(key).or_default();
+                let face = if k == 0 { "ground" } else { "structure" };
+                let square = ((sx / CHUNK).floor() as i64, (sz / CHUNK).floor() as i64);
+                // glass goes with the windows, apart from the rest of its mesh
+                let mut clear = (!kind.starts_with("breakable:window") && worn.iter().flatten().any(|w| w.1 == skins::Kind::Glass))
+                    .then(|| chunks.remove(&(format!("breakable:window {face}"), square.0, square.1)).unwrap_or_default());
+                let c = chunks.entry((format!("{kind}{face}"), square.0, square.1)).or_default();
                 // a corner shared by two colours is written once for each
-                let mut at: HashMap<(u32, Wear), u32> = HashMap::with_capacity(world.len());
+                let mut at: HashMap<(u32, Wear, bool), u32> = HashMap::with_capacity(world.len());
+                let first = laid.len();
+                let mut mixed: Vec<([Corner; 3], Skin)> = Vec::new();
                 for t in vt {
-                    let Some(skin) = worn.get(t[3] as usize).or(worn.first()).copied().flatten() else { continue };
+                    let Some((skin, how)) = worn.get(t[3] as usize).or(worn.first()).copied().flatten() else { continue };
+                    if how == skins::Kind::Blend || how == skins::Kind::Decal && tier == 0 && !trees[i] {
+                        let corner = |j: usize| {
+                            let q = t[4 + j] as usize;
+                            Corner { at: world[t[j] as usize], uv: uv.get(q).map(|u| u.map(skins::unhalf)).unwrap_or_default(), fade: fade.get(q).copied().unwrap_or(255) as f32 }
+                        };
+                        if how == skins::Kind::Blend {
+                            mixed.push(([corner(0), corner(1), corner(2)], skin));
+                            continue;
+                        }
+                        if laid.len() == first {
+                            laid.push(Laid { square, part: "decal structure".into(), mixed: false, tris: vec![] });
+                        }
+                        laid[first].tris.push(([corner(0), corner(1), corner(2)], skin));
+                        continue;
+                    }
+                    let glass = how == skins::Kind::Glass && !kind.starts_with("breakable:window");
+                    let c = if let (true, Some(g)) = (glass, clear.as_mut()) { g } else { &mut *c };
                     // overlays lie in the very plane of what is under them: 4 mm out of it
                     let off = if skin.cutout && tier == 0 {
                         let [a, b, d] = [0, 1, 2].map(|j| world[t[j] as usize]);
@@ -1031,7 +1082,7 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
                             Some(q) if tier == 0 && !trees[i] => Wear::at(&skin, *q, fade.get(t[4 + j] as usize).copied().unwrap_or(255)),
                             _ => Wear::plain(skin.rgb),
                         };
-                        *at.entry((t[j], wear)).or_insert_with(|| {
+                        *at.entry((t[j], wear, glass)).or_insert_with(|| {
                             let at = world[t[j] as usize];
                             c.0.push([0, 1, 2].map(|k| at[k] + off[k]));
                             c.1.push(wear);
@@ -1039,6 +1090,12 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
                         })
                     });
                     c.2.push(tri);
+                }
+                if !mixed.is_empty() {
+                    laid.push(Laid { square, part: format!("{kind}{face}"), mixed: true, tris: mixed });
+                }
+                if let Some(g) = clear {
+                    chunks.insert((format!("breakable:window {face}"), square.0, square.1), g);
                 }
                 if std::env::var("R6MAPS_STATS").is_ok() {
                     eprintln!("STAT {tier} {} {} {:.1} {} {}", vt.len(), p.mesh, size, it.light, kind.trim());
@@ -1048,6 +1105,109 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
                 } else {
                     structure_tris += vt.len()
                 }
+            }
+        }
+        // the surfaces the game makes. Soft walls' plaster is drawn from its panel (`panels`), but for what reaches past it
+        let mut tall: Vec<([f64; 3], [f64; 3])> = Vec::new();
+        let covers: HashMap<u64, Vec<([f64; 3], [f64; 3])>> = {
+            let mut m: HashMap<u64, Vec<_>> = HashMap::new();
+            for (lo, hi) in &walls {
+                let own = plaster::of_panel(&faces, *lo, *hi);
+                let (z0, z1) = own.iter().fold((lo[2], hi[2]), |z, f| (z.0.min(f.lo[2]), z.1.max(f.hi[2])));
+                tall.push(([lo[0], lo[1], z0], [hi[0], hi[1], z1]));
+                for f in &own {
+                    m.entry(f.entity).or_default().push(([lo[0], lo[1], z0], [hi[0], hi[1], z1]));
+                }
+            }
+            m
+        };
+        let mut no_skin = 0usize;
+        for s in &sheets {
+            if shapes.get(&s.entity).is_some_and(|k| *k == "hatch") {
+                continue;
+            }
+            let Some(skin) = skins.whole(s.material, s.paint).filter(|k| k.layer != skins::NONE && skins::kind(lib, s.material) != skins::Kind::Hidden) else { no_skin += 1; continue };
+            let under = covers.get(&s.entity);
+            let k = if s.hi[0] - s.lo[0] < s.hi[1] - s.lo[1] { 1 } else { 0 }; // along the wall
+            let inside = |p: [f32; 3]| under.is_some_and(|v| v.iter().any(|(lo, hi)| {
+                let (a, z) = (if k == 0 { p[0] } else { -p[2] } as f64, p[1] as f64);
+                a > lo[k] - 0.02 && a < hi[k] + 0.02 && z > lo[2] - 0.02 && z < hi[2] + 0.02
+            }));
+            let name = if s.flat() { "plate boards ground" } else { "sheet structure" };
+            for t in &s.tris {
+                let tri = t.map(|i| Corner { at: { let p = s.pos[i as usize]; [p[0] as f32, p[2] as f32, -p[1] as f32] }, uv: s.uv[i as usize], fade: 255.0 });
+                let mut left = vec![tri];
+                if under.is_some() {
+                    left = split_until(tri, 0.25, &|t| t.iter().all(|c| !inside(c.at)), &|t| t.iter().all(|c| inside(c.at)));
+                }
+                for t in left {
+                    // the squares they lie in: a floor can be larger than one
+                    let c = chunks.entry((name.to_string(), (t[0].at[0] as f64 / CHUNK).floor() as i64, (t[0].at[2] as f64 / CHUNK).floor() as i64)).or_default();
+                    push(c, &t, &skin);
+                    ground_tris += 1;
+                }
+            }
+        }
+        // what is laid over surfaces: only where one lies behind, as the game projects it. Its walls can have doors the
+        // picture runs across
+        // (`covered`: how much of a triangle has a surface at it)
+        let (mut mixed, laid): (Vec<Laid>, Vec<Laid>) = laid.into_iter().partition(|l| l.mixed);
+        let covered = |b: &Behind, t: &[Corner; 3]| { let v = samples(t); v.iter().filter(|p| b.any(**p, normal(t))).count() as f32 / v.len() as f32 };
+        let laid_tris = laid.iter().map(|l| l.tris.len()).sum::<usize>();
+        let mut behind = Behind::new(laid.iter().chain(&mixed), chunks.iter().filter(|(k, _)| !k.0.starts_with("breakable:window") && !k.0.starts_with("foliage")).map(|(_, c)| c), &tall);
+        // mixed surfaces, largest first: a stain lies on something, ground does not
+        let whole = |l: &Laid| l.tris.iter().map(|(t, _)| area(t)).sum::<f32>();
+        mixed.sort_by(|a, b| whole(b).total_cmp(&whole(a)));
+        let (mut stains, mut grounds) = (0usize, 0usize);
+        for l in &mixed {
+            let parts: Vec<f32> = l.tris.iter().map(|(t, _)| covered(&behind, t)).collect();
+            let on = l.tris.iter().zip(&parts).map(|((t, _), c)| area(t) * c).sum::<f32>() / whole(l).max(1e-6);
+            if on > 0.8 {
+                stains += 1;
+                continue;
+            }
+            grounds += 1;
+            let c = chunks.entry((l.part.clone(), l.square.0, l.square.1)).or_default();
+            for ((t, skin), _) in l.tris.iter().zip(&parts).filter(|(_, c)| on < 0.2 || **c < 1.0) {
+                push(c, &t.map(|v| Corner { fade: 255.0, ..v }), skin);
+                behind.add(t.map(|v| v.at));
+            }
+        }
+        let trimmed: Vec<(usize, Vec<([Corner; 3], Skin)>)> = {
+            use rayon::prelude::*;
+            laid.par_iter().enumerate().map(|(n, l)| {
+                let part = |t: &[Corner; 3]| covered(&behind, t);
+                let (mut on, mut all) = (0.0, 0.0);
+                for (t, _) in &l.tris {
+                    let a = area(t);
+                    all += a;
+                    on += a * part(t);
+                }
+                // mostly free: a flag, a hanging sign; or all of it on something
+                if on < 0.35 * all || on > 0.985 * all {
+                    return (n, l.tris.clone());
+                }
+                let least = (all.sqrt() / 40.0).clamp(0.12, 0.6); // finer for a poster than for a wall's worth of moss
+                (n, l.tris.iter().flat_map(|(t, s)| split_until(*t, least, &|t| part(t) == 1.0, &|t| part(t) == 0.0).into_iter().map(move |t| (t, *s))).collect())
+            }).collect()
+        };
+        let mut kept = 0usize;
+        for (n, tris) in trimmed {
+            let q = laid[n].square;
+            let c = chunks.entry((laid[n].part.clone(), q.0, q.1)).or_default();
+            for (t, skin) in &tris {
+                // they lie in the very plane of what is under them: 4 mm out of it
+                let off = normal(t).map(|x| x * 0.004);
+                push(c, &t.map(|v| Corner { at: [0, 1, 2].map(|k| v.at[k] + off[k]), ..v }), skin);
+                kept += 1;
+            }
+        }
+        if std::env::var("R6MAPS_STATS").is_ok() {
+            eprintln!("SHEETS {name}: {} drawn, {no_skin} without a picture; decals {laid_tris} triangles, {kept} after trimming; {grounds} mixed surfaces, {stains} stains left out", sheets.len());
+            let mut u: Vec<_> = unseen.iter().collect();
+            u.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+            for (m, (n, size)) in u.iter().take(30) {
+                eprintln!("  UNSEEN {m:x} {n} parts up to {size:.1} m, textures {}", lib.small.get(m).map(|b| level::refs(b, &textures, 0).len()).unwrap_or(0));
             }
         }
         let mut keys: Vec<_> = chunks.keys().cloned().collect();
@@ -1086,14 +1246,6 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
             }
         });
         let node = mul(&C, &transpose(&p.matrix));
-        if let Some((z, rects)) = &floors[i] {
-            let (bp, bt) = board_mesh(rects, *z);
-            let acc = w.positions(&bp);
-            let mesh = w.mesh(&format!("{:x} boards", p.mesh), acc, &bt);
-            const I: Mat4 = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]];
-            w.node("plate boards ground", mesh, &I, Some(json!({"entity": p.entity.to_string()})));
-            ground_tris += bt.len();
-        }
         let (kind, extras) = if p.group {
             (format!("breakable:{}", shapes[&p.entity]), Some(json!({"entity": p.entity.to_string(), "mesh": format!("{:x}", p.mesh)})))
         } else if stuck[i] {
@@ -1146,7 +1298,7 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
                 let mut end = 0;
                 let part = subs.get(&it.p.mesh).and_then(|s| s.iter().find(|x| { end += x.0; t[0] < end })).map(|x| x.1 as usize).unwrap_or(0);
                 let material = *worn_by.get(&(it.p.via, it.p.mesh))?.get(part)?;
-                let paint = lib.maps.get(key)?.entities.iter().find(|e| e.0 == it.p.entity).and_then(|e| skins::paints(&e.1).get(&material).copied());
+                let (material, paint) = dressed(it.p.entity, material)?;
                 skins.of(material, paint).filter(|s| !s.cutout)
             })
         })
@@ -1199,9 +1351,17 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
         let with = |k: &str, i: usize| panels.iter().filter(|p| p["shape"] == k && !p["sides"][i].is_null()).count();
         eprintln!("SKINS {name}: {} pictures; walls {} of {} and {}; hatches {} of {}; floors {} of {}; {} parts hidden", skins.count(), with("wall", 0), n("wall"), with("wall", 1), with("hatch", 1), n("hatch"), with("floor", 1), n("floor"), counts.get("hidden").copied().unwrap_or(0));
     }
+    // the surfaces the game makes, by the ids replays name when they are cut: which way each faces, z up
+    let made: Vec<_> = sheets.iter().filter(|s| (0..3).all(|k| s.hi[k] - s.lo[k] < 200.0)).map(|s| {
+        let c = [0, 1, 2].map(|j| s.pos[s.tris[0][j] as usize]);
+        let (u, v) = ([0, 1, 2].map(|k| c[1][k] - c[0][k]), [0, 1, 2].map(|k| c[2][k] - c[0][k]));
+        let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+        let l = n.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-12);
+        json!({"entity": s.entity.to_string(), "normal": n.map(|x| (x / l * 1000.0).round() / 1000.0)})
+    }).collect();
     let bytes = w.write(
         &out.join(format!("{stem}.glb")),
-        json!({"r6maps": {"map": name, "worldId": world.map(|x| x.to_string()), "archive": key, "format": FORMAT, "pictures": pictures, "panels": panels, "objects": objects, "inputs": inputs}}),
+        json!({"r6maps": {"map": name, "worldId": world.map(|x| x.to_string()), "archive": key, "format": FORMAT, "pictures": pictures, "panels": panels, "sheets": made, "objects": objects, "inputs": inputs}}),
     )?;
     let info = json!({
         "map": name, "archive": key, "worldId": world.map(|x| x.to_string()),
