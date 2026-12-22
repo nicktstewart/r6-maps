@@ -64,6 +64,32 @@ pub fn decode_mesh(body: &[u8]) -> Result<(Vec<[f32; 3]>, Vec<[u32; 3]>)> {
     Ok((pos, tris))
 }
 
+/// The texture coordinates of a mesh's vertices, in metres, as the half floats they are stored as. A mesh's vertex data
+/// is one run for each thing: positions (8 bytes a vertex), normals, tangents, colours (the last byte mixes a material's
+/// two layers), texture coordinates (4 each).
+pub fn decode_uvs(body: &[u8]) -> Vec<[u16; 2]> {
+    let at = forge::head(body).2;
+    let w = |i: usize| u32_at(body, at + 12 + 4 * i).unwrap_or(0) as usize;
+    if w(7) != 24 {
+        return vec![];
+    }
+    let n = w(8) / 24;
+    let run = at + 108 + 20 * n;
+    let Some(b) = body.get(run..run + 4 * n) else { return vec![] };
+    b.chunks_exact(4).map(|c| [u16::from_le_bytes([c[0], c[1]]), u16::from_le_bytes([c[2], c[3]])]).collect()
+}
+
+/// How much of each vertex is there (255: all), for what is laid over a surface: it fades out to 0 at its edges.
+pub fn decode_fades(body: &[u8]) -> Vec<u8> {
+    let at = forge::head(body).2;
+    let w = |i: usize| u32_at(body, at + 12 + 4 * i).unwrap_or(0) as usize;
+    if w(7) != 24 {
+        return vec![];
+    }
+    let n = w(8) / 24;
+    body.get(at + 108 + 16 * n..at + 108 + 20 * n).map(|b| b.chunks_exact(4).map(|c| c[3]).collect()).unwrap_or_default()
+}
+
 /// The parts of a mesh: how many vertices each has, in order, and which of its holder's materials it wears. Word 19 of
 /// the mesh is their number and word 23 where their table starts (from payload+12): 268 bytes each, with the material
 /// at +99 and the vertices at +102. None when the counts do not add up.

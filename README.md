@@ -56,12 +56,17 @@ A map is named by its display name (`Border`, `"Calypso Casino"`) or its archive
 | up to 120 m                | 2 m          | 3 m                      |
 | farther                    | 5 m          | 8 m                      |
 
-- **The game's colours.** Each surface has the average colour of its material's texture as a vertex colour, read from
-  the last (1 x 1) mip of the picture (`src/colors.rs`). No textures are written: they would be gigabytes. Pictures
-  that are masks for the shader (pure red, green, blue) are not used; those surfaces are grey. Small flat parts whose
-  picture is mostly holes (dirt, moss, stains) are left out (`decalTriangles` in the `.json`).
+- **The game's own surfaces.** Every material used on the map brings its picture, 256 pixels a side, and every object the
+  paint the game puts on that material (most walls share a few grey pictures and get their colour from paint). The
+  pictures are one block of BC1 data, all of them level by level (256 to 1 pixels), in the buffer view that
+  `asset.extras.r6maps.pictures` names (`view`, `count`, `size`, `levels`). Each vertex has `_TEX`: u and v as half
+  floats, the picture's layer (65535: none) and the paint in 5, 6 and 5 bits (sRGB; 0.73 leaves a picture as it is, so
+  the colour is picture x paint x 2 in linear light). `COLOR_0` is the average colour under that paint, for viewers
+  without the pictures and for everything over 35 m from the building; its alpha fades cut-out pictures. Materials
+  whose shader lays them over a surface (signs, cracks, leaves) have holes; grime is left out (`decalTriangles` in the
+  `.json`). See `src/skins.rs` and `src/colors.rs`.
 - **Compact.** Positions are 16-bit (`KHR_mesh_quantization`, scaled by each node), indices too, so a merged mesh of
-  more than 65,535 vertices is several nodes of the same name. A level is about 40 to 60 MB.
+  more than 65,535 vertices is several nodes of the same name. A level is about 80 to 130 MB.
 
 Border goes from 6.1M to 3.1M triangles. `--full` writes the old form instead: every
 placement is its own node at full detail, and breakables carry their `entity` and `mesh` ids in `extras`.
@@ -80,9 +85,9 @@ A breakable's shape comes from its bounds and its pieces:
 
 - a wall is at least 1.5 m across and 2 m tall; a `railing` (banister) is one whose pieces' feet climb steadily
   along it, or a thin waist-high object over 1.2 m long made of 6 or more balusters;
-- a floor is flat and at least 0.8 m wide, and a `hatch` when at most 2.4 m across. Either must lie flush with
-  the floor around it (within 15 cm of its top, just outside at least two of its edges); breakable table tops and
-  counters (Kafe: 1.6 m tops 0.8 m over the floor) are objects;
+- a `hatch` is the game's one hatch object, 2.17 m square and 0.44 m deep; a `floor` is flat, over 2.4 m across, and
+  lies flush with the floor around it (within 15 cm of its top, just outside at least two of its edges). Smaller flat
+  breakables are objects: rugs, table tops, display cases;
 - glass is a pane under 8 cm thick, upright or flat with nothing right under it (like a skylight); a flat pane
   lying on something is a rug (an object);
 - `decor` is an upright pane hung on a wall's face: a static part covers it from 0 to 12 cm behind, and no part
@@ -118,6 +123,9 @@ A soft wall's plaster is often taller than its panel of studs (3.5 to 4 m over 3
 a wall panel also has `plaster` (its lowest and highest point) and `faces` (the ids of its plaster faces, which replays
 name as the objects that shots cut); see `src/plaster.rs`.
 
+From format 15 wall, floor and hatch panels have `sides`: what their two faces wear (`layer`, `paint`, `color`, `repeats`
+per metre), a wall's towards the lower and the higher coordinate, a floor's below and above; null where unknown.
+
 `asset.extras.r6maps.inputs` holds the game's destruction inputs by id: what a bullet, pellet, grenade or charge
 breaks with (`strength` on three axes), its size (`radius`, or a `box` of half sizes with an `offset` from the cut,
 both along the cut's axes), a second, outer shape that is not understood yet (`outerBox`, `outerRadius`), for
@@ -126,7 +134,7 @@ bullets how far around the hit fragments break (`fragments`), and how the hole b
 cut by this id (r6-dissect's `cuts`), so the r6replay viewer sizes each cut as the game does. The layout is in
 `src/destruction.rs`.
 
-`asset.extras.r6maps.format` (now 13) changes when the output changes in a way that needs a rebuild.
+`asset.extras.r6maps.format` (now 15) changes when the output changes in a way that needs a rebuild.
 
 To return to the replays' frame (metres, Z up), rotate by +90ﾂｰ about X: the viewer does this.
 

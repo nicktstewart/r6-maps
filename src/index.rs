@@ -60,6 +60,7 @@ pub struct Library {
     pub maps: HashMap<String, MapArchive>, // archive key (pvp04_clubhouse) -> its entities
     pub inputs: HashMap<u64, crate::destruction::Input>, // destruction inputs, by the id replays name them with
     pub colors: HashMap<u64, crate::colors::Look>, // each material's average colour (colors.rs)
+    pub pixels: crate::colors::Pixels, // where the materials' pictures are
 }
 
 /// The archives a level draws on, in name order: the map archives (all of them: maps share models), the mesh
@@ -159,7 +160,7 @@ impl Library {
                 part
             })
             .collect();
-        let mut lib = Library { archives: vec![], kinds: HashMap::new(), small: HashMap::new(), meshes: HashMap::new(), maps: HashMap::new(), inputs: HashMap::new(), colors: HashMap::new() };
+        let mut lib = Library { archives: vec![], kinds: HashMap::new(), small: HashMap::new(), meshes: HashMap::new(), maps: HashMap::new(), inputs: HashMap::new(), colors: HashMap::new(), pixels: HashMap::new() };
         // first archive (in name order) wins, as in heat3d-r6-maps
         for part in parts {
             for (id, k) in part.kinds {
@@ -183,7 +184,7 @@ impl Library {
         if let Some(game) = paths.first().and_then(|p| p.parent()) {
             progress("reading the materials' colours");
             let mats = lib.ids_of(&[MATERIAL]);
-            lib.colors = crate::colors::read(&lib, game, &mats).unwrap_or_default();
+            (lib.colors, lib.pixels) = crate::colors::read(&lib, game, &mats).unwrap_or_default();
         }
         Ok(lib)
     }

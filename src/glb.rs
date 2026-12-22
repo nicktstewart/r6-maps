@@ -1,7 +1,42 @@
 //! Just enough binary glTF for a level: each mesh stored once, every placement a node with its matrix.
 
+use crate::skins::{self, Skin};
 use serde_json::{Value, json};
 use std::path::Path;
+
+/// What a corner wears: its colour, and its place on a picture as `_TEX` holds it (u and v as half floats, the
+/// picture's layer, the paint in 5, 6 and 5 bits).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Wear {
+    pub rgb: [u8; 3],
+    /// How much of a cut-out picture is there (255: all).
+    pub there: u8,
+    pub tex: [u16; 4],
+}
+
+impl Wear {
+    pub fn plain(rgb: [u8; 3]) -> Wear {
+        Wear { rgb, there: 255, tex: [0, 0, skins::NONE, 0] }
+    }
+
+    /// At a mesh's own texture coordinates.
+    pub fn at(s: &Skin, uv: [u16; 2], there: u8) -> Wear {
+        let [u, v] = [0, 1].map(|k| skins::unhalf(uv[k]) * s.repeats[k]);
+        Wear { there: if s.cutout { there } else { 255 }, ..Wear::on(s, u, v) }
+    }
+
+    /// Laid flat over the map: `x`, `y` in metres.
+    pub fn flat(s: &Skin, x: f32, y: f32) -> Wear {
+        Wear::on(s, x * s.repeats[0], y * s.repeats[1])
+    }
+
+    fn on(s: &Skin, u: f32, v: f32) -> Wear {
+        if s.layer == skins::NONE {
+            return Wear::plain(s.rgb);
+        }
+        Wear { rgb: s.rgb, there: 255, tex: [skins::half(u), skins::half(v), s.layer, skins::packed(s.paint)] }
+    }
+}
 
 #[derive(Default)]
 pub struct Writer {
@@ -44,9 +79,9 @@ impl Writer {
     }
 
     /// A coloured mesh with its node, in the compact form: positions as whole numbers from 0 to 65535 across the mesh's
-    /// bounds (KHR_mesh_quantization; the node scales them back, to about a millimetre over 40 m), a colour per
-    /// vertex, and 16-bit indices, so a mesh of more than 65535 vertices becomes several nodes of the same name.
-    pub fn colored(&mut self, name: &str, pos: &[[f32; 3]], colors: &[[u8; 3]], tris: &[[u32; 3]]) {
+    /// bounds (KHR_mesh_quantization; the node scales them back, to about a millimetre over 40 m), a colour and
+    /// a place on a picture (`_TEX`) per vertex, and 16-bit indices, so a mesh of more than 65535 vertices becomes several nodes of the same name.
+    pub fn skinned(&mut self, name: &str, pos: &[[f32; 3]], wears: &[Wear], tris: &[[u32; 3]]) {
         let mut start = 0;
         while start < tris.len() {
             let mut at: std::collections::HashMap<u32, u16> = Default::default();
@@ -71,7 +106,7 @@ impl Writer {
                 }
             }
             let span = [0, 1, 2].map(|k| (hi[k] - lo[k]).max(1e-3));
-            let (mut raw, mut col) = (Vec::with_capacity(verts.len() * 8), Vec::with_capacity(verts.len() * 4));
+            let (mut raw, mut col, mut tex) = (Vec::with_capacity(verts.len() * 8), Vec::with_capacity(verts.len() * 4), Vec::with_capacity(verts.len() * 8));
             let (mut qlo, mut qhi) = ([u16::MAX; 3], [0u16; 3]);
             for v in &verts {
                 for k in 0..3 {
@@ -82,8 +117,9 @@ impl Writer {
                 }
                 raw.extend_from_slice(&[0, 0]);
                 // glTF colours are linear light
-                col.extend(colors[*v as usize].map(|c| ((c as f32 / 255.0).powf(2.2) * 255.0).round() as u8));
-                col.push(255);
+                col.extend(wears[*v as usize].rgb.map(|c| ((c as f32 / 255.0).powf(2.2) * 255.0).round() as u8));
+                col.push(wears[*v as usize].there);
+                tex.extend(wears[*v as usize].tex.iter().flat_map(|x| x.to_le_bytes()));
             }
             let p = self.add(&raw, 34962, "VEC3", 5123, verts.len(), None);
             let view = self.views.len() - 1;
@@ -93,13 +129,24 @@ impl Writer {
             self.accessors[p]["max"] = json!(qhi);
             let c = self.add(&col, 34962, "VEC4", 5121, verts.len(), None);
             self.accessors[c]["normalized"] = json!(true);
+            let t = self.add(&tex, 34962, "VEC4", 5123, verts.len(), None);
             let i = self.add(&idx, 34963, "SCALAR", 5123, idx.len() / 2, None);
-            self.meshes.push(json!({"name": name, "primitives": [{"attributes": {"POSITION": p, "COLOR_0": c}, "indices": i}]}));
+            self.meshes.push(json!({"name": name, "primitives": [{"attributes": {"POSITION": p, "COLOR_0": c, "_TEX": t}, "indices": i}]}));
             let s = span;
             self.nodes.push(json!({"name": name, "mesh": self.meshes.len() - 1, "matrix": [s[0], 0, 0, 0, 0, s[1], 0, 0, 0, 0, s[2], 0, lo[0], lo[1], lo[2], 1]}));
             self.quantized = true;
             start = end;
         }
+    }
+
+    /// Data of no kind glTF knows (the pictures); its buffer view.
+    pub fn data(&mut self, raw: &[u8]) -> usize {
+        while self.blob.len() % 4 != 0 {
+            self.blob.push(0);
+        }
+        self.views.push(json!({"buffer": 0, "byteOffset": self.blob.len(), "byteLength": raw.len()}));
+        self.blob.extend_from_slice(raw);
+        self.views.len() - 1
     }
 
     pub fn mesh(&mut self, name: &str, positions: usize, tris: &[[u32; 3]]) -> usize {

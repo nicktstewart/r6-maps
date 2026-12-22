@@ -14,3 +14,4 @@ pub mod index;
 pub mod install;
 pub mod level;
 pub mod plaster;
+pub mod skins;

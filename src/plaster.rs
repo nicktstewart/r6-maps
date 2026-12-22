@@ -10,9 +10,12 @@
 //! these entities as the objects that shots cut. (Checked on six Calypso Casino rounds: 1926 of the 1988 cuts on
 //! objects with an outline land inside it.)
 
+use crate::colors::Rgb;
 use crate::forge::{f32_at, u32_at};
 use crate::index::{self, Library};
 use crate::level::{self, Mat4};
+use crate::skins;
+use std::collections::HashSet;
 
 const FRAME: u32 = 0xE6673B79;
 const CORNER: u32 = 0x80A1A5C6;
@@ -22,6 +25,8 @@ pub struct Face {
     pub entity: u64,
     pub lo: [f64; 3],
     pub hi: [f64; 3],
+    /// The material its group names, and the paint the entity puts on it.
+    pub material: Option<(u64, Option<Rgb>)>,
 }
 
 impl Face {
@@ -62,12 +67,19 @@ fn outline(b: &[u8]) -> Vec<[f64; 3]> {
 pub fn faces(lib: &Library, map: &str) -> Vec<Face> {
     let Some(m) = lib.maps.get(map) else { return vec![] };
     let groups = lib.ids_of(&[index::GROUP]);
+    let mats: HashSet<u64> = lib.colors.keys().copied().collect();
     let mut out = Vec::new();
     for (entity, body) in &m.entities {
         let Some(w) = level::matrix_of(body) else { continue };
         let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        let mut worn = Vec::new();
         for g in level::refs(body, &groups, 80) {
-            for p in lib.small.get(&g).map(|b| outline(b)).unwrap_or_default() {
+            let Some(b) = lib.small.get(&g) else { continue };
+            let corners = outline(b);
+            if !corners.is_empty() {
+                worn.extend(level::refs(b, &mats, 0));
+            }
+            for p in corners {
                 for k in 0..3 {
                     let v = p[0] * w[0][k] + p[1] * w[1][k] + p[2] * w[2][k] + w[3][k];
                     lo[k] = lo[k].min(v);
@@ -76,7 +88,10 @@ pub fn faces(lib: &Library, map: &str) -> Vec<Face> {
             }
         }
         if lo[0].is_finite() {
-            out.push(Face { entity: *entity, lo, hi });
+            // the painted one, if any: the others are the studs' and the broken edges'
+            let paints = skins::paints(body);
+            let material = worn.iter().find(|m| paints.contains_key(m)).or(worn.first()).map(|m| (*m, paints.get(m).copied()));
+            out.push(Face { entity: *entity, lo, hi, material });
         }
     }
     out

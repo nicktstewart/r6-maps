@@ -18,6 +18,8 @@
 //! plans can be checked against without shipping any geometry.
 
 use crate::colors::Rgb;
+use crate::glb::Wear;
+use crate::skins::{self, Skin, Skins};
 use crate::glb::Writer;
 use crate::index::{self, Library};
 use crate::level::{self, Mat4, Placed};
@@ -28,12 +30,12 @@ use std::collections::HashMap;
 use std::path::Path;
 
 /// The level format version: levels written by an older one should be rebuilt (the viewer level changed in 0.2; 11 leaves out hulls; 12 names trees `foliage`; 13 has the materials' colours, and stores positions and indices in 16 bits; 14 has soft walls' plaster: its height and ids).
-pub const FORMAT: u32 = 14;
+pub const FORMAT: u32 = 15;
 /// What a surface without a known colour gets.
 const PLAIN: Rgb = [150, 152, 156];
-/// Decals: at most this thick and this wide (metres), with less than this much of their picture there.
-const DECAL_THIN: f32 = 0.25;
-const DECAL_SIZE: f32 = 8.0;
+/// The group of every hatch.
+const HATCH: u64 = 0x7ae5c60;
+/// Overlays with less of their picture there than this are not drawn as one colour.
 const DECAL_ALPHA: u8 = 150;
 pub const PROP_TRIANGLES: usize = 1500;
 pub const PROP_SIZE: f32 = 15.0;
@@ -348,8 +350,8 @@ fn cluster<const N: usize>(pos: &[[f32; 3]], tris: &[[u32; N]], lo: [f32; 3], ce
 }
 
 /// A mesh's triangles split into those facing up (ground) and the rest (structure), each with only its own vertices.
-fn split(pos: &[[f32; 3]], tris: &[[u32; 4]], up: [f32; 3]) -> [(Vec<[f32; 3]>, Vec<[u32; 4]>); 2] {
-    let mut out: [(Vec<[f32; 3]>, Vec<[u32; 4]>); 2] = Default::default();
+fn split<const N: usize>(pos: &[[f32; 3]], tris: &[[u32; N]], up: [f32; 3]) -> [(Vec<[f32; 3]>, Vec<[u32; N]>); 2] {
+    let mut out: [(Vec<[f32; 3]>, Vec<[u32; N]>); 2] = Default::default();
     let mut remap = [vec![u32::MAX; pos.len()], vec![u32::MAX; pos.len()]];
     for q in tris {
         let t = [q[0], q[1], q[2]];
@@ -368,7 +370,9 @@ fn split(pos: &[[f32; 3]], tris: &[[u32; 4]], up: [f32; 3]) -> [(Vec<[f32; 3]>, 
             }
             *r
         });
-        out[k].1.push([tri[0], tri[1], tri[2], q[3]]);
+        let mut n = *q;
+        n[..3].copy_from_slice(&tri);
+        out[k].1.push(n);
     }
     out
 }
@@ -512,10 +516,14 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
     let bodies = lib.read_meshes(&ids);
     let mut meshes: HashMap<u64, (Vec<[f32; 3]>, Vec<[u32; 3]>, [f32; 3], [f32; 3])> = HashMap::new();
     let mut subs: HashMap<u64, Vec<(u32, u8)>> = HashMap::new();
+    let mut uvs: HashMap<u64, Vec<[u16; 2]>> = HashMap::new();
+    let mut fades: HashMap<u64, Vec<u8>> = HashMap::new();
     for (id, b) in &bodies {
         if let Some(s) = level::submeshes(b) {
             subs.insert(*id, s);
         }
+        uvs.insert(*id, level::decode_uvs(b));
+        fades.insert(*id, level::decode_fades(b));
         if let Ok((pos, tris)) = level::decode_mesh(b) {
             if tris.is_empty() {
                 continue;
@@ -714,7 +722,7 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
         }
         best
     };
-    // a hatch or a breakable floor lies flush with the floor around it: just outside at least two of its edges, the
+    // a breakable floor lies flush with the floor around it: just outside at least two of its edges, the
     // floor is within 15 cm of its top. Breakable table tops, counters and ledges (Kafe: 1.6 m tops 0.8 m over the
     // floor) are not
     let flush = |lo: [f64; 3], hi: [f64; 3]| -> bool {
@@ -727,7 +735,7 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
     };
     let shapes: HashMap<u64, &'static str> = breakables
         .iter()
-        .map(|(e, (lo, hi, _, _))| {
+        .map(|(e, (lo, hi, _, via))| {
             let mut shape = shape_of(*lo, *hi);
             if shape == "window" && hi[2] - lo[2] <= 0.1 {
                 let c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
@@ -739,11 +747,17 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
                     shape = "object";
                 }
             }
-            // a hatch: a breakable floor of at most 2.4 m across (the larger ones are floors players blow through)
-            if shape == "floor" && (hi[0] - lo[0]).max(hi[1] - lo[1]) <= 2.4 {
+            // a hatch: the game has one (`HATCH`), 2.17 m square and 0.44 m deep (132 of them on 26 maps; Border's and others stand
+            // at an angle, so their bounds are wider). Other small flat breakables are not floors: rugs and mats lie
+            // on one, and Coastline's display case (1.22 x 1.08 m) stands on one
+            let d = [0, 1, 2].map(|k| hi[k] - lo[k]);
+            let hatch = *via == HATCH || shape == "floor" && (0.4..0.5).contains(&d[2]) && d[0].min(d[1]) >= 2.1 && d[0].max(d[1]) <= 3.1 && (d[0] - d[1]).abs() < 0.3;
+            if hatch {
                 shape = "hatch";
+            } else if shape == "floor" && d[0].max(d[1]) <= 2.4 {
+                shape = "object";
             }
-            if (shape == "floor" || shape == "hatch") && !flush(*lo, *hi) {
+            if shape == "floor" && !flush(*lo, *hi) {
                 shape = "object";
             }
             // a painting, poster, mirror or screen: an upright pane hung on a wall's face, not set in an opening.
@@ -847,6 +861,26 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
         }
     }
 
+    // what everything wears: the pictures of the materials placed in this map, and of its plaster and boards
+    let faces = plaster::faces(lib, key);
+    let worn_by: HashMap<(u64, u64), Vec<u64>> = items.iter().map(|it| (it.p.via, it.p.mesh)).collect::<std::collections::HashSet<_>>().into_iter().map(|k| (k, level::materials(lib, k.0, k.1, &mats))).collect();
+    let skins = Skins::new(lib, if light { worn_by.values().flatten().copied().chain(faces.iter().filter_map(|f| Some(f.material?.0))).collect::<Vec<_>>() } else { vec![] }.into_iter());
+    let face_skin = |f: &plaster::Face| f.material.and_then(|(m, p)| skins.of(m, p));
+    // the floor over (x, y) whose boards lie at most `reach` from height z: the smallest outline there (a room's inside
+    // a hall's bounds), or with `near` the closest one
+    let level_faces = |z: f64, reach: f64| faces.iter().filter(move |f| f.hi[2] - f.lo[2] < 0.05 && (f.lo[2] - z).abs() < reach);
+    let floor_at = |x: f64, y: f64, z: f64, reach: f64, near: bool| {
+        level_faces(z, reach)
+            .filter_map(|f| {
+                let off = (f.lo[0] - x).max(x - f.hi[0]).max(0.0).hypot((f.lo[1] - y).max(y - f.hi[1]).max(0.0));
+                // (a ceiling's outline can lie as close as the floor's over it: the nearer height first)
+                (off == 0.0 || near && off < 3.0).then(|| (((f.lo[2] - z).abs() * 10.0).round(), off, (f.hi[0] - f.lo[0]) * (f.hi[1] - f.lo[1]), f))
+            })
+            .filter_map(|(dz, off, area, f)| Some((dz, off, area, face_skin(f)?)))
+            .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.total_cmp(&b.2)))
+            .map(|f| f.3)
+    };
+
     // pass 2: the level
     let mut w = Writer::default();
     let mut dropped = 0usize;
@@ -863,10 +897,13 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
             [q(&cx, 0.05, centre[0] - 40.0) - CORE_MARGIN, q(&cy, 0.05, centre[1] - 40.0) - CORE_MARGIN],
             [q(&cx, 0.95, centre[0] + 40.0) + CORE_MARGIN, q(&cy, 0.95, centre[1] + 40.0) + CORE_MARGIN],
         ];
-        type Part = (Vec<[f32; 3]>, Vec<[u32; 4]>);
-        type Chunk = (Vec<[f32; 3]>, Vec<Rgb>, Vec<[u32; 3]>);
-        // the colour of each part of a mesh, by holder and mesh
-        let mut wears: HashMap<(u64, u64), Vec<(Rgb, bool)>> = HashMap::new();
+        // a triangle: its corners, the part of the mesh it is in, and the mesh's vertices its corners came from
+        type Part = (Vec<[f32; 3]>, Vec<[u32; 7]>);
+        type Chunk = (Vec<[f32; 3]>, Vec<Wear>, Vec<[u32; 3]>);
+        let paints: HashMap<u64, HashMap<u64, Rgb>> = lib.maps.get(key).map(|m| m.entities.iter().map(|(id, b)| (*id, skins::paints(b))).filter(|x| !x.1.is_empty()).collect()).unwrap_or_default();
+        // parts with a material and no picture at all are not drawn by the game: blockers, sound and light volumes
+        let mut bare: HashMap<u64, bool> = HashMap::new();
+        let mut hidden = 0usize;
         let mut decals = 0usize;
         let mut cache: HashMap<(u64, [i32; 3], bool, usize), [Part; 2]> = HashMap::new();
         let mut chunks: HashMap<(String, i64, i64), Chunk> = HashMap::new();
@@ -888,20 +925,36 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
             let parts = cache.entry(vkey).or_insert_with(|| {
                 // each triangle with the part of the mesh it is in: the parts' vertices come one after another
                 let ends: Vec<u32> = subs.get(&p.mesh).map(|s| s.iter().scan(0, |n, x| { *n += x.0; Some(*n) }).collect()).unwrap_or_default();
-                let tris: &Vec<[u32; 4]> = &tris.iter().map(|t| [t[0], t[1], t[2], ends.partition_point(|e| *e <= t[0]) as u32]).collect();
+                let tris: &Vec<[u32; 7]> = &tris.iter().map(|t| [t[0], t[1], t[2], ends.partition_point(|e| *e <= t[0]) as u32, t[0], t[1], t[2]]).collect();
                 let (pos, tris) = if it.plate { (pos.clone(), tris.clone()) } else { cluster(pos, tris, *lo, cell / scale).unwrap_or_default() };
                 let (pos, tris) = if it.light && tris.len() > PROP_BUDGET { simplify(&pos, &tris) } else { (pos, tris) };
                 split(&pos, &tris, it.up)
             });
             if let Some((z, rects)) = &floors[i] {
-                let (bp, bt) = board_mesh(rects, *z);
                 let (sx, sz) = ((it.lo[0] + it.hi[0]) / 2.0, -(it.lo[1] + it.hi[1]) / 2.0);
                 let c = chunks.entry(("plate boards ground".to_string(), (sx / CHUNK).floor() as i64, (sz / CHUNK).floor() as i64)).or_default();
-                let base = c.0.len() as u32;
-                c.1.extend(std::iter::repeat_n([134, 112, 88], bp.len())); // wood
-                c.0.extend(bp);
-                c.2.extend(bt.iter().map(|t| t.map(|i| i + base)));
-                ground_tris += bt.len();
+                // one rectangle can lie under several rooms: cut along their floors' edges
+                let mut pieces = Vec::new();
+                for r in rects {
+                    let cuts = |k: usize| {
+                        let mut v = vec![r[k], r[k + 2]];
+                        v.extend(level_faces(*z, 0.25).flat_map(|f| [f.lo[k], f.hi[k]]).filter(|c| *c > r[k] + 0.02 && *c < r[k + 2] - 0.02));
+                        v.sort_by(f64::total_cmp);
+                        v.dedup_by(|a, b| (*a - *b).abs() < 0.02);
+                        v
+                    };
+                    let (xs, ys) = (cuts(0), cuts(1));
+                    pieces.extend(xs.windows(2).flat_map(|x| ys.windows(2).map(move |y| [x[0], y[0], x[1], y[1]])));
+                }
+                for r in &pieces {
+                    let (bp, bt) = board_mesh(std::slice::from_ref(r), *z);
+                    let base = c.0.len() as u32;
+                    let skin = floor_at((r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0, *z, 0.25, true);
+                    c.1.extend(bp.iter().map(|v| skin.map(|k| Wear::flat(&k, v[0], v[2])).unwrap_or(Wear::plain([134, 112, 88])))); // wood
+                    c.0.extend(bp);
+                    c.2.extend(bt.iter().map(|t| t.map(|i| i + base)));
+                    ground_tris += bt.len();
+                }
             }
             let kind = if p.group {
                 format!("breakable:{} ", shapes[&p.entity])
@@ -914,20 +967,37 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
             } else {
                 String::new()
             };
-            let i0 = i;
-            let worn = wears.entry((p.via, p.mesh)).or_insert_with(|| {
-                let ms = level::materials(lib, p.via, p.mesh, &mats);
-                // dirt, moss, stains and papers laid on a surface: small, flat, and mostly holes. Drawn whole they
-                // would be patches of another colour
-                let (lo, hi) = (meshes[&p.mesh].2, meshes[&p.mesh].3);
-                let e = [0, 1, 2].map(|k| (hi[k] - lo[k]) * scale);
-                let flat = e.iter().copied().fold(f32::MAX, f32::min) < DECAL_THIN && e.iter().copied().fold(0.0, f32::max) < DECAL_SIZE;
-                let of = |i: usize| ms.get(i).and_then(|m| lib.colors.get(m)).map(|l| (l.rgb, flat && !p.group && !trees[i0] && l.alpha < DECAL_ALPHA)).unwrap_or((PLAIN, false));
+            // what each part of the mesh wears; None: not drawn
+            let worn: Vec<Option<Skin>> = {
+                let ms = &worn_by[&(p.via, p.mesh)];
+                let paint = paints.get(&p.entity);
+                let plain = |rgb: Rgb| Some(Skin { layer: skins::NONE, paint: skins::NEUTRAL, rgb, repeats: [1.0; 2], cutout: false });
+                let mut of = |i: usize| {
+                    let Some(m) = ms.get(i) else { return plain(PLAIN) };
+                    if !it.plate && !kind.starts_with("breakable:window") && *bare.entry(*m).or_insert_with(|| lib.small.get(m).is_some_and(|b| level::refs(b, &textures, 0).is_empty())) {
+                        hidden += 1;
+                        return None;
+                    }
+                    let own = paint.and_then(|p| p.get(m)).copied();
+                    // (before anything else: these need not have a picture)
+                    if !trees[i] && skins::kind(lib, *m) == skins::Kind::Grime {
+                        decals += 1;
+                        return None;
+                    }
+                    let Some(s) = skins.of(*m, own) else { return plain(own.filter(|c| *c != skins::NEUTRAL).unwrap_or(PLAIN)) };
+                    // overlays too far away for their picture, whose average would be a solid patch
+                    if !trees[i] && s.cutout && lib.colors[m].alpha < DECAL_ALPHA && (tier > 0 || s.layer == skins::NONE) {
+                        decals += 1;
+                        return None;
+                    }
+                    Some(s)
+                };
                 match subs.get(&p.mesh) {
                     Some(s) => s.iter().map(|x| of(x.1 as usize)).collect(),
                     None => vec![of(0)],
                 }
-            });
+            };
+            let (uv, fade) = (&uvs[&p.mesh], &fades[&p.mesh]);
             let m = mul(&C, &transpose(&p.matrix));
             for (k, (vp, vt)) in parts.iter().enumerate() {
                 if vt.is_empty() {
@@ -941,17 +1011,30 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
                 let key = (format!("{kind}{}", if k == 0 { "ground" } else { "structure" }), (sx / CHUNK).floor() as i64, (sz / CHUNK).floor() as i64);
                 let c = chunks.entry(key).or_default();
                 // a corner shared by two colours is written once for each
-                let mut at: HashMap<(u32, Rgb), u32> = HashMap::with_capacity(world.len());
+                let mut at: HashMap<(u32, Wear), u32> = HashMap::with_capacity(world.len());
                 for t in vt {
-                    let (color, decal) = worn.get(t[3] as usize).or(worn.first()).copied().unwrap_or((PLAIN, false));
-                    if decal {
-                        decals += 1;
-                        continue;
-                    }
+                    let Some(skin) = worn.get(t[3] as usize).or(worn.first()).copied().flatten() else { continue };
+                    // overlays lie in the very plane of what is under them: 4 mm out of it
+                    let off = if skin.cutout && tier == 0 {
+                        let [a, b, d] = [0, 1, 2].map(|j| world[t[j] as usize]);
+                        let (u, v) = ([0, 1, 2].map(|k| b[k] - a[k]), [0, 1, 2].map(|k| d[k] - a[k]));
+                        let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+                        let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-12);
+                        n.map(|x| x / l * 0.004)
+                    } else {
+                        [0.0; 3]
+                    };
                     let tri = [0, 1, 2].map(|j| {
-                        *at.entry((t[j], color)).or_insert_with(|| {
-                            c.0.push(world[t[j] as usize]);
-                            c.1.push(color);
+                        // far from the building corners move by a metre and more, and leaves are cut out of their
+                        // pictures: one colour there
+                        let wear = match uv.get(t[4 + j] as usize) {
+                            Some(q) if tier == 0 && !trees[i] => Wear::at(&skin, *q, fade.get(t[4 + j] as usize).copied().unwrap_or(255)),
+                            _ => Wear::plain(skin.rgb),
+                        };
+                        *at.entry((t[j], wear)).or_insert_with(|| {
+                            let at = world[t[j] as usize];
+                            c.0.push([0, 1, 2].map(|k| at[k] + off[k]));
+                            c.1.push(wear);
                             c.0.len() as u32 - 1
                         })
                     });
@@ -970,11 +1053,12 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
         let mut keys: Vec<_> = chunks.keys().cloned().collect();
         keys.sort();
         for k in keys {
-            let (pos, colors, tris) = &chunks[&k];
-            w.colored(&format!("{} #{},{}", k.0, k.1, k.2), pos, colors, tris);
+            let (pos, wears, tris) = &chunks[&k];
+            w.skinned(&format!("{} #{},{}", k.0, k.1, k.2), pos, wears, tris);
         }
         variants_len = cache.len();
         *counts.entry("decals").or_default() += decals;
+        *counts.entry("hidden").or_default() += hidden;
     }
     let mut variants: HashMap<(u64, [i32; 3], bool), Variant> = HashMap::new();
     for (i, it) in items.iter().enumerate().filter(|_| !light) {
@@ -1045,7 +1129,29 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
     // the viewer sizes reinforcements to the wall panel they sit on, so the panels' bounds travel with the level
     // (with their ids, which replays use for the objects their cuts land on; furniture and decor ids are listed so
     // the viewer can leave their cuts out)
-    let faces = plaster::faces(lib, key);
+    // what the fixed floor just outside a hatch wears, for hatches whose own boards name nothing
+    let beside = |lo: [f64; 3], hi: [f64; 3]| -> Option<Skin> {
+        let (cx, cy) = ((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0);
+        [[lo[0] - 0.3, cy], [hi[0] + 0.3, cy], [cx, lo[1] - 0.3], [cx, hi[1] + 0.3]].iter().find_map(|q| {
+            items.iter().filter(|it| !it.p.group && !it.plate && it.lo[0] < q[0] && it.hi[0] > q[0] && it.lo[1] < q[1] && it.hi[1] > q[1] && it.hi[2] > hi[2] - 0.15 && it.lo[2] < hi[2] + 0.15).find_map(|it| {
+                let (pos, tris, _, _) = meshes.get(&it.p.mesh)?;
+                let m = &it.p.matrix;
+                let at = |v: [f32; 3]| [0, 1, 2].map(|c| (0..3).map(|k| v[k] as f64 * m[k][c]).sum::<f64>() + m[3][c]);
+                let t = tris.iter().find(|t| {
+                    let [a, b, c] = t.map(|i| at(pos[i as usize]));
+                    let d = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1]);
+                    let (u, v) = (((b[1] - c[1]) * (q[0] - c[0]) + (c[0] - b[0]) * (q[1] - c[1])) / d, ((c[1] - a[1]) * (q[0] - c[0]) + (a[0] - c[0]) * (q[1] - c[1])) / d);
+                    d.abs() > 1e-9 && u >= 0.0 && v >= 0.0 && u + v <= 1.0 && (u * a[2] + v * b[2] + (1.0 - u - v) * c[2] - hi[2]).abs() < 0.12
+                })?;
+                let mut end = 0;
+                let part = subs.get(&it.p.mesh).and_then(|s| s.iter().find(|x| { end += x.0; t[0] < end })).map(|x| x.1 as usize).unwrap_or(0);
+                let material = *worn_by.get(&(it.p.via, it.p.mesh))?.get(part)?;
+                let paint = lib.maps.get(key)?.entities.iter().find(|e| e.0 == it.p.entity).and_then(|e| skins::paints(&e.1).get(&material).copied());
+                skins.of(material, paint).filter(|s| !s.cutout)
+            })
+        })
+    };
+    let skin_json = |s: Skin| json!({"layer": (s.layer != skins::NONE).then_some(s.layer), "paint": s.paint, "color": s.rgb, "repeats": s.repeats});
     let panels: Vec<_> = list.iter().filter(|b| b["shape"] != "object" && b["shape"] != "stairs").map(|b| {
         let mut p = json!({"entity": b["entity"], "shape": b["shape"], "min": b["min"], "max": b["max"]});
         // a soft wall's plaster: its faces' ids (the objects the replays' cuts name) and how far up and down it goes
@@ -1055,6 +1161,22 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
             let r = |v: f64| (v * 1000.0).round() / 1000.0;
             p["faces"] = json!(own.iter().map(|f| f.entity.to_string()).collect::<Vec<_>>());
             p["plaster"] = json!([r(own.iter().map(|f| f.lo[2]).fold(f64::INFINITY, f64::min)), r(own.iter().map(|f| f.hi[2]).fold(f64::NEG_INFINITY, f64::max))]);
+        }
+        // what its two sides wear: a wall's towards the lower and the higher coordinate, a floor's below and above
+        let (lo, hi) = (at("min"), at("max"));
+        let sides: [Option<Skin>; 2] = if b["shape"] == "wall" {
+            let k = if hi[0] - lo[0] < hi[1] - lo[1] { 0 } else { 1 };
+            let mid = (lo[k] + hi[k]) / 2.0;
+            [false, true].map(|up| own.iter().filter(|f| (f.lo[k] > mid) == up).find_map(|f| face_skin(f)))
+        } else if b["shape"] == "hatch" || b["shape"] == "floor" {
+            let mut s = [lo[2], hi[2]].map(|z| floor_at((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, z, ((hi[2] - lo[2]) / 2.0).max(0.12), false));
+            s[1] = s[1].or_else(|| beside(lo, hi));
+            s
+        } else {
+            [None, None]
+        };
+        if sides.iter().any(|s| s.is_some()) {
+            p["sides"] = json!(sides.map(|s| s.map(skin_json)));
         }
         p
     }).collect();
@@ -1071,9 +1193,15 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
     let mut inputs: Vec<_> = lib.inputs.iter().collect();
     inputs.sort_by_key(|(id, _)| **id);
     let inputs: serde_json::Map<String, serde_json::Value> = inputs.into_iter().map(|(id, i)| (id.to_string(), json!(i))).collect();
+    let pictures = (skins.count() > 0).then(|| json!({"view": w.data(&skins.blob), "count": skins.count(), "size": skins::SIZE, "levels": skins::MIPS, "format": "bc1"}));
+    if std::env::var("R6MAPS_STATS").is_ok() {
+        let n = |k: &str| panels.iter().filter(|p| p["shape"] == k).count();
+        let with = |k: &str, i: usize| panels.iter().filter(|p| p["shape"] == k && !p["sides"][i].is_null()).count();
+        eprintln!("SKINS {name}: {} pictures; walls {} of {} and {}; hatches {} of {}; floors {} of {}; {} parts hidden", skins.count(), with("wall", 0), n("wall"), with("wall", 1), with("hatch", 1), n("hatch"), with("floor", 1), n("floor"), counts.get("hidden").copied().unwrap_or(0));
+    }
     let bytes = w.write(
         &out.join(format!("{stem}.glb")),
-        json!({"r6maps": {"map": name, "worldId": world.map(|x| x.to_string()), "archive": key, "format": FORMAT, "panels": panels, "objects": objects, "inputs": inputs}}),
+        json!({"r6maps": {"map": name, "worldId": world.map(|x| x.to_string()), "archive": key, "format": FORMAT, "pictures": pictures, "panels": panels, "objects": objects, "inputs": inputs}}),
     )?;
     let info = json!({
         "map": name, "archive": key, "worldId": world.map(|x| x.to_string()),

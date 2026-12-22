@@ -1,5 +1,5 @@
-//! One colour per material: the average of its colour texture, so a level can be drawn in the game's own colours
-//! without its textures (gigabytes, and slow to load).
+//! One colour per material: the average of its colour texture, for what is far away or has no picture of its own in
+//! the level (skins.rs has the pictures).
 //!
 //! ```text
 //! material  names textures; each texture resource holds at payload+12 its slot:u32 (0 colour, 1 normals, 2 gloss)
@@ -10,13 +10,13 @@
 //!           bytes more. The last block of the mips is the 1x1 one: the picture's average
 //! ```
 
-use crate::forge::{self, Forge, u32_at, u64_at};
+use crate::forge::{self, Chunk, Forge, u32_at, u64_at};
 use crate::index::{self, Library};
 use crate::level;
 use anyhow::Result;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub type Rgb = [u8; 3];
 
@@ -29,14 +29,14 @@ pub struct Look {
 }
 
 /// What follows a picture's data.
-const FOOTER: usize = 73;
+pub const FOOTER: usize = 73;
 
 /// The texture archives with the smallest mips.
 fn is_small_mips(n: &str) -> bool {
     n.ends_with("_textures0.forge") && !n.contains("mtx") && !n.contains("events") && !n.contains("gui")
 }
 
-fn rgb565(v: u16) -> [i32; 3] {
+pub fn rgb565(v: u16) -> [i32; 3] {
     let (r, g, b) = ((v >> 11) as i32, ((v >> 5) & 63) as i32, (v & 31) as i32);
     [(r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)]
 }
@@ -55,10 +55,12 @@ fn bc1(b: &[u8]) -> Rgb {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
 pub struct Slot0 {
     pub pixels: u64,
-    pub format: u32,
     pub width: u32,
+    pub height: u32,
+    pub levels: u32,
     pub bytes: u32,
 }
 
@@ -73,7 +75,7 @@ pub fn slot0(lib: &Library, material: u64, textures: &HashSet<u64>) -> Option<Sl
         }
         let m = lib.small.get(&u64_at(b, at + 23)?)?;
         let a = forge::head(m).2;
-        Some(Slot0 { pixels: u64_at(m, a + 117)?, format: u32_at(m, a + 73)?, width: u32_at(m, a + 77)?, bytes: u32_at(m, a + 97)? })
+        Some(Slot0 { pixels: u64_at(m, a + 117)?, width: u32_at(m, a + 77)?, height: u32_at(m, a + 81)?, levels: u32_at(m, a + 89)?, bytes: u32_at(m, a + 97)? })
     })
 }
 
@@ -83,14 +85,33 @@ fn is_mask(c: Rgb) -> bool {
     *hi > 200 && *hi - *lo > 170
 }
 
-/// The average colour of each material.
-pub fn read(lib: &Library, game: &Path, materials: &HashSet<u64>) -> Result<HashMap<u64, Look>> {
+/// Where a picture's data is: its archive and blocks.
+pub type Pixels = HashMap<u64, (PathBuf, Vec<Chunk>)>;
+
+/// The last `need` bytes of a picture's data (or all of it).
+pub fn tail(lib: &Library, pixels: u64, need: usize) -> Option<Vec<u8>> {
+    let (path, chunks) = lib.pixels.get(&pixels)?;
+    let f = Forge::open(path).ok()?;
+    let (mut n, mut from) = (0usize, chunks.len());
+    while from > 0 && n < need {
+        from -= 1;
+        n += chunks[from].size as usize;
+    }
+    let mut out = Vec::with_capacity(n);
+    for c in &chunks[from..] {
+        out.extend(forge::chunk_bytes(&f.data, c).ok()?);
+    }
+    Some(out)
+}
+
+/// The average colour of each material, and where the pictures are.
+pub fn read(lib: &Library, game: &Path, materials: &HashSet<u64>) -> Result<(HashMap<u64, Look>, Pixels)> {
     let textures = lib.ids_of(&[index::TEXTURE]);
     let of: HashMap<u64, Slot0> = materials.iter().filter_map(|m| Some((*m, slot0(lib, *m, &textures)?))).collect();
     let want: HashSet<u64> = of.values().map(|s| s.pixels).collect();
     let mut paths: Vec<_> = std::fs::read_dir(game)?.filter_map(|e| Some(e.ok()?.path())).filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| is_small_mips(&n.to_lowercase()))).collect();
     paths.sort();
-    let found: HashMap<u64, Vec<u8>> = paths
+    let found: HashMap<u64, (Vec<u8>, (PathBuf, Vec<Chunk>))> = paths
         .par_iter()
         .flat_map_iter(|p| {
             let mut out = Vec::new();
@@ -104,14 +125,15 @@ pub fn read(lib: &Library, game: &Path, materials: &HashSet<u64>) -> Result<Hash
                             tail.extend(forge::chunk_bytes(&f.data, c).unwrap_or_default());
                         }
                         let from = tail.len().saturating_sub(FOOTER + 16);
-                        out.push((id, tail.split_off(from)));
+                        out.push((id, (tail.split_off(from), (p.clone(), blocks.chunks.clone()))));
                     }
                 });
             }
             out
         })
         .collect();
-    Ok(of.iter().filter_map(|(m, s)| Some((*m, decode(found.get(&s.pixels)?, s.bytes % 16 == 0).filter(|c| !is_mask(c.rgb))?))).collect())
+    let looks = of.iter().filter_map(|(m, s)| Some((*m, decode(&found.get(&s.pixels)?.0, s.bytes % 16 == 0).filter(|c| !is_mask(c.rgb))?))).collect();
+    Ok((looks, found.into_iter().map(|(id, (_, at))| (id, at)).collect()))
 }
 
 /// The last 1x1 mip before the footer (chains of 8-byte blocks add up to an odd number of them, 16-byte ones cannot). The pictures are BC1 (8 bytes a block) or BC3 (16, its last 8 the colours, laid
