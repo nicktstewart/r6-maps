@@ -106,7 +106,8 @@ are cut, with the way each faces.
 
 Signs and cracks are flat meshes that the game projects on what lies behind them, so they run on over doorways and past
 corners. r6-maps cuts them to where a surface lies within 7 cm. One shader mixes two pictures for outdoor ground and worn
-walls, and also for stains: a part with another surface right behind it is a stain and is left out.
+walls, and also for stains: a part with another surface right behind it is a stain and is left out. Level overlays whose
+picture the game does not flag as cut out are the ground itself where nothing lies under them (Oregon's yard).
 
 Other untextured parts are left out of the level (`skippedUntextured` in the `.json`): they are boxes in windows and
 doorways, such as blockers and sound or light volumes, that the game does not draw either and that would cover

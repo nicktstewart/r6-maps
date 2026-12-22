@@ -90,6 +90,12 @@ pub fn kind(lib: &Library, material: u64) -> Kind {
     }
 }
 
+/// Whether an overlay's picture has no holes by the game's own flag: it is faded or mixed by the vertices instead, and may
+/// be the ground itself (Oregon's yard).
+pub fn loose(lib: &Library, material: u64) -> bool {
+    matches!(kind(lib, material), Kind::Cutout | Kind::Decal) && lib.small.get(&material).is_some_and(|b| b.get(forge::head(b).2 + 24 + 29) == Some(&0))
+}
+
 const PAINT: u32 = 0xE75325AD;
 const SWAP: u32 = 0xDA61FCA4;
 const PART: u32 = 0x050002DF;
@@ -392,6 +398,7 @@ fn pack(img: &[[f32; 4]], n: usize) -> Vec<u8> {
 /// and how often the picture repeats per metre.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Skin {
+    pub material: u64,
     pub layer: u16,
     pub paint: Rgb,
     pub rgb: Rgb,
@@ -442,6 +449,6 @@ impl<'a> Skins<'a> {
         let paint = paint.unwrap_or_else(|| own_paint(self.lib, material));
         let cutout = !whole && kind(self.lib, material).cut();
         let layer = self.slots.get(&material).and_then(|s| self.layers.get(&(s.pixels, cutout))).copied().unwrap_or(NONE);
-        Some(Skin { layer, paint, rgb: painted(look.rgb, paint), repeats: repeats(self.lib, material), cutout })
+        Some(Skin { material, layer, paint, rgb: painted(look.rgb, paint), repeats: repeats(self.lib, material), cutout })
     }
 }

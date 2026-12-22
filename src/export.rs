@@ -415,6 +415,8 @@ struct Laid {
     part: String,
     /// Two pictures mixed: drawn as a surface unless one is behind it already.
     mixed: bool,
+    /// Overlays without holes, lying level: ground where nothing is under them, or else signs and dirt on it.
+    loose: bool,
     tris: Vec<([Corner; 3], Skin)>,
 }
 
@@ -915,7 +917,7 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
         (parts.is_empty() || parts.contains(&to)).then(|| (to, paints.get(&to).or(paints.get(&m)).copied()))
     };
     let worn_by: HashMap<(u64, u64), Vec<u64>> = items.iter().map(|it| (it.p.via, it.p.mesh)).collect::<std::collections::HashSet<_>>().into_iter().map(|k| (k, level::materials(lib, k.0, k.1, &mats))).collect();
-    let skins = Skins::new(lib, if light { worn_by.values().flatten().copied().chain(dress.values().flat_map(|d| d.1.values().copied())).map(|m| (m, false)).chain(faces.iter().filter_map(|f| Some((f.material?.0, true)))).chain(sheets.iter().map(|s| (s.material, true))).collect::<Vec<_>>() } else { vec![] }.into_iter());
+    let skins = Skins::new(lib, if light { worn_by.values().flatten().copied().chain(dress.values().flat_map(|d| d.1.values().copied())).flat_map(|m| [Some((m, false)), skins::loose(lib, m).then_some((m, true))]).flatten().chain(faces.iter().filter_map(|f| Some((f.material?.0, true)))).chain(sheets.iter().map(|s| (s.material, true))).collect::<Vec<_>>() } else { vec![] }.into_iter());
     let face_skin = |f: &plaster::Face| f.material.and_then(|(m, p)| skins.whole(m, p));
     // the floor over (x, y) whose boards lie at most `reach` from height z: the smallest outline there (a room's inside
     // a hall's bounds), or with `near` the closest one
@@ -951,6 +953,7 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
         // a triangle: its corners, the part of the mesh it is in, and the mesh's vertices its corners came from
         type Part = (Vec<[f32; 3]>, Vec<[u32; 7]>);
         let mut kinds: HashMap<u64, skins::Kind> = HashMap::new();
+        let mut looses: HashMap<u64, bool> = HashMap::new();
         let mut unseen: HashMap<u64, (usize, f64)> = HashMap::new();
         let mut hidden = 0usize;
         let mut decals = 0usize;
@@ -1006,7 +1009,7 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
                     let glass = how == skins::Kind::Glass || kind.starts_with("breakable:window");
                     let s = skins.of(m, own); // (one colour for a picture too small to need drawing)
                     // what has no picture the game does not draw either: blockers, sound and light volumes
-                    let Some(s) = s.or(glass.then_some(Skin { layer: skins::NONE, paint: skins::NEUTRAL, rgb: PLAIN, repeats: [1.0; 2], cutout: false })) else {
+                    let Some(s) = s.or(glass.then_some(Skin { material: 0, layer: skins::NONE, paint: skins::NEUTRAL, rgb: PLAIN, repeats: [1.0; 2], cutout: false })) else {
                         hidden += 1;
                         let u = unseen.entry(m).or_default();
                         *u = (u.0 + 1, u.1.max(size));
@@ -1046,19 +1049,30 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
                 let mut at: HashMap<(u32, Wear, bool), u32> = HashMap::with_capacity(world.len());
                 let first = laid.len();
                 let mut mixed: Vec<([Corner; 3], Skin)> = Vec::new();
+                let mut level: Vec<([Corner; 3], Skin)> = Vec::new();
                 for t in vt {
                     let Some((skin, how)) = worn.get(t[3] as usize).or(worn.first()).copied().flatten() else { continue };
-                    if how == skins::Kind::Blend || how == skins::Kind::Decal && tier == 0 && !trees[i] {
+                    // an overlay lying level, without holes: its place tells whether it is the ground
+                    let mut flat = || tier == 0 && !trees[i] && !p.group && matches!(how, skins::Kind::Cutout | skins::Kind::Decal) && {
+                        let m = worn_by[&(p.via, p.mesh)].get(if worn.len() > 1 { t[3] as usize } else { 0 }).and_then(|m| dressed(p.entity, *m));
+                        m.is_some_and(|m| *looses.entry(m.0).or_insert_with(|| skins::loose(lib, m.0)))
+                    };
+                    let flat = flat() && normal(&[0, 1, 2].map(|j| Corner { at: world[t[j] as usize], uv: [0.0; 2], fade: 0.0 }))[1].abs() > 0.7;
+                    if flat || how == skins::Kind::Blend || how == skins::Kind::Decal && tier == 0 && !trees[i] {
                         let corner = |j: usize| {
                             let q = t[4 + j] as usize;
                             Corner { at: world[t[j] as usize], uv: uv.get(q).map(|u| u.map(skins::unhalf)).unwrap_or_default(), fade: fade.get(q).copied().unwrap_or(255) as f32 }
                         };
+                        if flat {
+                            level.push(([corner(0), corner(1), corner(2)], skin));
+                            continue;
+                        }
                         if how == skins::Kind::Blend {
                             mixed.push(([corner(0), corner(1), corner(2)], skin));
                             continue;
                         }
                         if laid.len() == first {
-                            laid.push(Laid { square, part: "decal structure".into(), mixed: false, tris: vec![] });
+                            laid.push(Laid { square, part: "decal structure".into(), mixed: false, loose: false, tris: vec![] });
                         }
                         laid[first].tris.push(([corner(0), corner(1), corner(2)], skin));
                         continue;
@@ -1092,7 +1106,10 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
                     c.2.push(tri);
                 }
                 if !mixed.is_empty() {
-                    laid.push(Laid { square, part: format!("{kind}{face}"), mixed: true, tris: mixed });
+                    laid.push(Laid { square, part: format!("{kind}{face}"), mixed: true, loose: false, tris: mixed });
+                }
+                if !level.is_empty() {
+                    laid.push(Laid { square, part: format!("{kind}{face}"), mixed: true, loose: true, tris: level });
                 }
                 if let Some(g) = clear {
                     chunks.insert((format!("breakable:window {face}"), square.0, square.1), g);
@@ -1162,6 +1179,22 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
         for l in &mixed {
             let parts: Vec<f32> = l.tris.iter().map(|(t, _)| covered(&behind, t)).collect();
             let on = l.tris.iter().zip(&parts).map(|((t, _), c)| area(t) * c).sum::<f32>() / whole(l).max(1e-6);
+            // ground laid as an overlay: whole where it is the surface, its picture's shape where something is under it
+            if l.loose {
+                let ground = on < 0.5 && whole(l) > 2.0;
+                grounds += ground as usize;
+                for ((t, skin), cover) in l.tris.iter().zip(&parts) {
+                    let solid = (ground && *cover < 1.0).then(|| skins.whole(skin.material, Some(skin.paint))).flatten();
+                    if let Some(s) = solid {
+                        push(chunks.entry((l.part.clone(), l.square.0, l.square.1)).or_default(), &t.map(|v| Corner { fade: 255.0, ..v }), &s);
+                        behind.add(t.map(|v| v.at));
+                    } else {
+                        let off = normal(t).map(|x| x * 0.004);
+                        push(chunks.entry(("decal structure".into(), l.square.0, l.square.1)).or_default(), &t.map(|v| Corner { at: [0, 1, 2].map(|k| v.at[k] + off[k]), ..v }), skin);
+                    }
+                }
+                continue;
+            }
             if on > 0.8 {
                 stains += 1;
                 continue;
