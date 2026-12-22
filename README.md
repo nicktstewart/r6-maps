@@ -34,6 +34,7 @@ cargo build --release
 | `installs`                                                | The installations found (Ubisoft Connect, Steam).               |
 | `list [--game <folder>]`                                  | The maps in an installation.                                    |
 | `build <Map>... \| --all [--game <folder>] --out <folder>` | Build levels. `--full` writes every placement at full detail.   |
+| `gadgets [--game <folder>] --out <folder>`                | `Gadgets.glb`: the models of what operators place and throw.    |
 | `probe <file.forge>`                                      | Resource types in one archive (for a new game build, see below). |
 | `survey [--game <folder>]`                                | Which types name meshes, and which name those.                   |
 | `find <id>... [--game <folder>]`                          | Where resources with these ids are, their first bytes (`R6MAPS_BYTES`), and what names them. |
@@ -65,7 +66,8 @@ A map is named by its display name (`Border`, `"Calypso Casino"`) or its archive
   without the pictures and for everything over 35 m from the building; its alpha fades cut-out pictures. Materials
   that lie over a surface (signs, cracks) or are flagged as cut out (leaves, litter, fences) have holes, see-through ones
   go with the windows, and grime is left out (`decalTriangles` in the `.json`). A part whose material has no picture at
-  all is not drawn. Models come with stand-in materials ("OVERRIDE ME PAPER") that each object swaps for its own;
+  all is not drawn. A holder lists its materials in the order of its
+  model's parts; the number each part carries is another order in a fifth of the models. Models come with stand-in materials ("OVERRIDE ME PAPER") that each object swaps for its own;
   r6-maps wears the object's. See `src/skins.rs` and `src/colors.rs`.
 - **Compact.** Positions are 16-bit (`KHR_mesh_quantization`, scaled by each node), indices too, so a merged mesh of
   more than 65,535 vertices is several nodes of the same name. A level is about 80 to 130 MB.
@@ -80,7 +82,6 @@ Node names start with the part:
 | `ground`, `structure`                    | Faces split by their normal: walkable or not.         |
 | `plate boards ground` | Flat surfaces the game makes as it plays: breakable floors, carpets, ceilings. |
 | `sheet structure` | Upright ones: low walls beside stairs, skirting, plaster past its panel of studs. |
-| `decal structure` | Signs, cracks, paint and moss, 4 mm off the surface they lie on. |
 | `decor ground`, `decor structure` | Posters, signs and boards stuck flat on a soft wall: thin upright fixed parts at least 30 cm wide inside its bounds. They are not breakable and would hide its holes. |
 | `breakable:<shape>` (followed by ` ground` or ` structure`) | Breakables by shape: `wall`, `railing`, `hatch`, `floor`, `window`, `decor`, `stairs`, `object`. |
 
@@ -104,8 +105,8 @@ those patterns themselves; before, it guessed the boards from the joists under t
 plates under floors are not drawn. `asset.extras.r6maps.sheets` lists the patterns' ids, which replays name when they
 are cut, with the way each faces.
 
-Signs and cracks are flat meshes that the game projects on what lies behind them, so they run on over doorways and past
-corners. r6-maps cuts them to where a surface lies within 7 cm. One shader mixes two pictures for outdoor ground and worn
+From format 17 signs, cracks, paint and moss that only lie over a surface are left out, for a simpler look. An upright one
+with nothing behind it is a part of its object and is drawn in one solid colour. One shader mixes two pictures for outdoor ground and worn
 walls, and also for stains: a part with another surface right behind it is a stain and is left out. Level overlays whose
 picture the game does not flag as cut out are the ground itself where nothing lies under them (Oregon's yard).
 
@@ -114,6 +115,14 @@ doorways, such as blockers and sound or light volumes, that the game does not dr
 the openings. Hulls the game does not draw are left out too (`skippedHulls`): huge shapes of big faces that
 reach far over the building and stand steep faces in its rooms. Fortress places one 140 m hull 59 times around
 the fort; no other map has one.
+
+About a quarter of a map's furniture is placed as objects made of whole entities (kind `BF72B398`: a desk, its drawers
+and what stands on it). From format 17 r6-maps places their parts too. What every game mode adds stands in a level at
+once: Secure Area's containers are left out, and `asset.extras.r6maps.bombs` lists where the bombs stand (x, y, z and
+heading in radians), two for each site.
+
+`Gadgets.glb` has one node for each model, in colours without pictures, in the object's own frame. Its
+`asset.extras.items` gives the node of each item id, which is the `asset` a replay names; `00000000` is the bomb.
 
 Trees and tall hedges (2.5 m and over) are named `foliage` (`trees` in the `.json` counts them): a floor plan leaves
 their canopies out, and the 3D view draws them as before. The game names no trees, so r6-maps tells them by shape:

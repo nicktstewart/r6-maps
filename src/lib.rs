@@ -9,6 +9,7 @@ pub mod colors;
 pub mod destruction;
 pub mod export;
 pub mod forge;
+pub mod gadgets;
 pub mod glb;
 pub mod index;
 pub mod install;

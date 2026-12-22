@@ -15,6 +15,9 @@ pub const MESH: u32 = 0xABEB2DFB;
 pub const WRAPPER: u32 = 0x7DFEB735;
 pub const GROUP: u32 = 0xADBF7FFE;
 pub const ENTITY: u32 = 0x3ADFCF6C;
+/// An object made of whole entities, one after another: desks with their drawers, tables, cupboards, crates (Y11S4's id).
+/// A quarter of a map's furniture is in these: about 440 on each.
+pub const COMPOSITE: u32 = 0xBF72B398;
 pub const WORLD: u32 = 0xB4F9751B;
 pub const MATERIAL: u32 = 0x505A2021;
 pub const TEXTURE: u32 = 0x87CE3D94;
@@ -145,6 +148,8 @@ impl Library {
                             }
                         } else if key.is_some() && kind == ENTITY {
                             map.entities.push((rid, r.to_vec()));
+                        } else if key.is_some() && kind == COMPOSITE {
+                            map.entities.extend(crate::level::parts_of(r));
                         } else if key.is_some() && kind == WORLD && map.world.is_none() {
                             map.world = Some(rid);
                         }

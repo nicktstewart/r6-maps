@@ -9,6 +9,8 @@
 //! group    kind 0xADBF7FFE: several meshes: a breakable object
 //! entity   kind 0x3ADFCF6C (map archive): `kind, id, kind`, its 4x4 world matrix (16 f32, row-vector
 //!          form, translation in 12..14), then components naming wrappers or groups
+//! composite  kind 0xBF72B398 (map archive): several entities, each inside it from its own id: `id, kind` and then as
+//!          above. Their matrices are the world's too
 //! ```
 //!
 //! The world matrix is in the replays' frame: metres, Z up. Layout from Holdi601's heat3d-r6-maps (MIT).
@@ -19,6 +21,10 @@ use anyhow::{Result, bail};
 use std::collections::{HashMap, HashSet};
 
 pub type Mat4 = [[f64; 4]; 4];
+
+/// The least vertex stride of meshes with moving parts (gadgets, drones, weapons): positions as `x, y, z: f32`, normals and two
+/// more runs of 4 bytes, texture coordinates, then the bones and their weights.
+const SKINNED: usize = 36;
 
 /// (positions, triangles) of a mesh's first level of detail.
 pub fn decode_mesh(body: &[u8]) -> Result<(Vec<[f32; 3]>, Vec<[u32; 3]>)> {
@@ -39,6 +45,9 @@ pub fn decode_mesh(body: &[u8]) -> Result<(Vec<[f32; 3]>, Vec<[u32; 3]>)> {
     let i16_at = |p: usize| i16::from_le_bytes([body[p], body[p + 1]]) as f32;
     let pos: Vec<[f32; 3]> = (0..count)
         .map(|v| {
+            if stride >= SKINNED {
+                return [0, 4, 8].map(|k| f32_at(body, buf + 12 * v + k).unwrap_or(0.0));
+            }
             let p = buf + 8 * v;
             let s = i16_at(p + 6) / 32768.0;
             [i16_at(p) * s, i16_at(p + 2) * s, i16_at(p + 4) * s]
@@ -91,8 +100,10 @@ pub fn decode_fades(body: &[u8]) -> Vec<u8> {
 }
 
 /// The parts of a mesh: how many vertices each has, in order, and which of its holder's materials it wears. Word 19 of
-/// the mesh is their number and word 23 where their table starts (from payload+12): 268 bytes each, with the material
-/// at +99 and the vertices at +102. None when the counts do not add up.
+/// the mesh is their number and word 23 where their table starts (from payload+12): 268 bytes each, with a number at
+/// +99 and the vertices at +102. Holders list materials in the parts' own order; the number is that same order except
+/// in a fifth of the models, where it is another one (wearing by it stretches pictures wrongly on two parts in three).
+/// It counts only where parts share one. None when the counts do not add up.
 pub fn submeshes(body: &[u8]) -> Option<Vec<(u32, u8)>> {
     let at = forge::head(body).2;
     let w = |i: usize| u32_at(body, at + 12 + 4 * i);
@@ -106,6 +117,8 @@ pub fn submeshes(body: &[u8]) -> Option<Vec<(u32, u8)>> {
             Some((u16::from_le_bytes([*body.get(r + 102)?, *body.get(r + 103)?]) as u32, *body.get(r + 99)?))
         })
         .collect::<Option<_>>()?;
+    let shared = (1..n).any(|k| out[..k].iter().any(|x| x.1 == out[k].1));
+    let out = out.into_iter().enumerate().map(|(k, x)| (x.0, if shared { x.1 } else { k as u8 })).collect::<Vec<_>>();
     (out.iter().map(|x| x.0).sum::<u32>() == verts).then_some(out)
 }
 
@@ -143,6 +156,26 @@ pub fn matrix_of(body: &[u8]) -> Option<Mat4> {
         return None;
     }
     Some(m)
+}
+
+/// The entities a composite holds, each as a resource of its own.
+pub fn parts_of(body: &[u8]) -> Vec<(u64, Vec<u8>)> {
+    let at = forge::head(body).2;
+    let starts: Vec<usize> = (at + 24..body.len().saturating_sub(76)).filter(|&o| u32_at(body, o).map(index::canon) == Some(index::ENTITY)).collect();
+    starts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &o)| {
+            let (kind, id) = (u32_at(body, o)?, u64_at(body, o - 8)?);
+            let end = starts.get(i + 1).map(|n| n - 8).unwrap_or(body.len());
+            let mut out = vec![0u8; 8];
+            out.extend(kind.to_le_bytes());
+            out.extend(id.to_le_bytes());
+            out.extend(&body[o..end]);
+            matrix_of(&out)?;
+            Some((id, out))
+        })
+        .collect()
 }
 
 /// Each 8-byte value from `start` on that is one of `ids`, in offset order.

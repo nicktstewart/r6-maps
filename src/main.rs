@@ -316,8 +316,14 @@ fn run() -> Result<()> {
                 }
             }
         }
+        Some("gadgets") => {
+            let g = game(&args)?;
+            let out = PathBuf::from(arg(&args, "--out").ok_or_else(|| anyhow::anyhow!("--out <folder> is needed"))?);
+            let lib = index::Library::build(&index::select(&g)?, &|m| eprintln!("  {m}"))?;
+            println!("{}", r6_maps::gadgets::build(&lib, &g, &out)?);
+        }
         _ => {
-            println!("r6-maps installs | list [--game <folder>] | build <Map>... | --all [--game <folder>] --out <folder> [--full]");
+            println!("r6-maps installs | list [--game <folder>] | build <Map>... | --all [--game <folder>] --out <folder> [--full] | gadgets [--game <folder>] --out <folder>");
         }
     }
     Ok(())
