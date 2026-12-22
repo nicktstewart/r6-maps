@@ -29,7 +29,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::path::Path;
 
-/// The level format version: levels written by an older one should be rebuilt (the viewer level changed in 0.2; 11 leaves out hulls; 12 names trees `foliage`; 13 has the materials' colours, and stores positions and indices in 16 bits; 14 has soft walls' plaster: its height and ids; 15 has the game's pictures; 16 draws the game's own floors, ceilings and low walls, and each object's own materials; 17 has the furniture the game stores in pieces, and leaves out decals).
+/// The level format version: levels written by an older one should be rebuilt (the viewer level changed in 0.2; 11 leaves out hulls; 12 names trees `foliage`; 13 has the materials' colours, and stores positions and indices in 16 bits; 14 has soft walls' plaster: its height and ids; 15 has the game's pictures; 16 draws the game's own floors, ceilings and low walls, and each object's own materials; 17 has the furniture the game stores in pieces, and leaves out decals; 18 keeps the edges of the ground outside the building).
 pub const FORMAT: u32 = 18;
 /// What a surface without a known colour gets.
 const PLAIN: Rgb = [150, 152, 156];
@@ -309,7 +309,7 @@ const TIERS: [(f64, f32, f64); 4] = [(0.0, 0.02, 0.4), (35.0, 1.0, 1.0), (120.0,
 /// Outside the building, pieces at least this large (metres) keep finer cells than their tier's, from `FINE` up, as long
 /// as they have at most `GROUND_DENSITY` triangles for each square metre they lie on. On cells of a metre edges move
 /// inwards by up to that much: lawns and roads that meet edge to edge came apart (a dark gap round Coastline's car park)
-/// and got stepped outlines. Most ground has few triangles, so this adds 1 to 2 % to a level.
+/// and got stepped outlines. Most ground has few triangles, so with `KERB` this adds 3 % over all maps (0.2 to 9 % each).
 const GROUND_SIZE: f64 = 6.0;
 const FINE: f32 = 0.05;
 const GROUND_DENSITY: f32 = 2.0;
