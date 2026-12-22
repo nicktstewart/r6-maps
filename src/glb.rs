@@ -10,6 +10,7 @@ pub struct Writer {
     accessors: Vec<Value>,
     meshes: Vec<Value>,
     nodes: Vec<Value>,
+    quantized: bool,
 }
 
 impl Writer {
@@ -42,6 +43,65 @@ impl Writer {
         self.add(&raw, 34962, "VEC3", 5126, pts.len(), Some((lo, hi)))
     }
 
+    /// A coloured mesh with its node, in the compact form: positions as whole numbers from 0 to 65535 across the mesh's
+    /// bounds (KHR_mesh_quantization; the node scales them back, to about a millimetre over 40 m), a colour per
+    /// vertex, and 16-bit indices, so a mesh of more than 65535 vertices becomes several nodes of the same name.
+    pub fn colored(&mut self, name: &str, pos: &[[f32; 3]], colors: &[[u8; 3]], tris: &[[u32; 3]]) {
+        let mut start = 0;
+        while start < tris.len() {
+            let mut at: std::collections::HashMap<u32, u16> = Default::default();
+            let mut verts: Vec<u32> = Vec::new();
+            let mut idx: Vec<u8> = Vec::new();
+            let mut end = start;
+            while end < tris.len() && verts.len() + 3 <= 65535 {
+                for v in tris[end] {
+                    let i = *at.entry(v).or_insert_with(|| {
+                        verts.push(v);
+                        (verts.len() - 1) as u16
+                    });
+                    idx.extend_from_slice(&i.to_le_bytes());
+                }
+                end += 1;
+            }
+            let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+            for v in &verts {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(pos[*v as usize][k]);
+                    hi[k] = hi[k].max(pos[*v as usize][k]);
+                }
+            }
+            let span = [0, 1, 2].map(|k| (hi[k] - lo[k]).max(1e-3));
+            let (mut raw, mut col) = (Vec::with_capacity(verts.len() * 8), Vec::with_capacity(verts.len() * 4));
+            let (mut qlo, mut qhi) = ([u16::MAX; 3], [0u16; 3]);
+            for v in &verts {
+                for k in 0..3 {
+                    let q = ((pos[*v as usize][k] - lo[k]) / span[k] * 65535.0).round() as u16;
+                    qlo[k] = qlo[k].min(q);
+                    qhi[k] = qhi[k].max(q);
+                    raw.extend_from_slice(&q.to_le_bytes());
+                }
+                raw.extend_from_slice(&[0, 0]);
+                // glTF colours are linear light
+                col.extend(colors[*v as usize].map(|c| ((c as f32 / 255.0).powf(2.2) * 255.0).round() as u8));
+                col.push(255);
+            }
+            let p = self.add(&raw, 34962, "VEC3", 5123, verts.len(), None);
+            let view = self.views.len() - 1;
+            self.views[view]["byteStride"] = json!(8);
+            self.accessors[p]["normalized"] = json!(true);
+            self.accessors[p]["min"] = json!(qlo);
+            self.accessors[p]["max"] = json!(qhi);
+            let c = self.add(&col, 34962, "VEC4", 5121, verts.len(), None);
+            self.accessors[c]["normalized"] = json!(true);
+            let i = self.add(&idx, 34963, "SCALAR", 5123, idx.len() / 2, None);
+            self.meshes.push(json!({"name": name, "primitives": [{"attributes": {"POSITION": p, "COLOR_0": c}, "indices": i}]}));
+            let s = span;
+            self.nodes.push(json!({"name": name, "mesh": self.meshes.len() - 1, "matrix": [s[0], 0, 0, 0, 0, s[1], 0, 0, 0, 0, s[2], 0, lo[0], lo[1], lo[2], 1]}));
+            self.quantized = true;
+            start = end;
+        }
+    }
+
     pub fn mesh(&mut self, name: &str, positions: usize, tris: &[[u32; 3]]) -> usize {
         let raw: Vec<u8> = tris.iter().flatten().flat_map(|i| i.to_le_bytes()).collect();
         let idx = self.add(&raw, 34963, "SCALAR", 5125, tris.len() * 3, None);
@@ -65,7 +125,7 @@ impl Writer {
     }
 
     pub fn write(mut self, path: &Path, extras: Value) -> std::io::Result<usize> {
-        let doc = json!({
+        let mut doc = json!({
             "asset": {"version": "2.0", "generator": "r6-maps", "extras": extras},
             "scene": 0,
             "scenes": [{"nodes": (0..self.nodes.len()).collect::<Vec<_>>()}],
@@ -75,6 +135,10 @@ impl Writer {
             "bufferViews": self.views,
             "buffers": [{"byteLength": self.blob.len()}],
         });
+        if self.quantized {
+            doc["extensionsUsed"] = json!(["KHR_mesh_quantization"]);
+            doc["extensionsRequired"] = json!(["KHR_mesh_quantization"]);
+        }
         let mut text = serde_json::to_vec(&doc)?;
         while text.len() % 4 != 0 {
             text.push(b' ');

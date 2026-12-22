@@ -64,6 +64,45 @@ pub fn decode_mesh(body: &[u8]) -> Result<(Vec<[f32; 3]>, Vec<[u32; 3]>)> {
     Ok((pos, tris))
 }
 
+/// The parts of a mesh: how many vertices each has, in order, and which of its holder's materials it wears. Word 19 of
+/// the mesh is their number and word 23 where their table starts (from payload+12): 268 bytes each, with the material
+/// at +99 and the vertices at +102. None when the counts do not add up.
+pub fn submeshes(body: &[u8]) -> Option<Vec<(u32, u8)>> {
+    let at = forge::head(body).2;
+    let w = |i: usize| u32_at(body, at + 12 + 4 * i);
+    let (n, table, verts) = (w(19)? as usize, at + 12 + w(23)? as usize, w(8)? / w(7)?.max(1));
+    if n == 0 || n > 64 {
+        return None;
+    }
+    let out: Vec<(u32, u8)> = (0..n)
+        .map(|k| {
+            let r = table + 268 * k;
+            Some((u16::from_le_bytes([*body.get(r + 102)?, *body.get(r + 103)?]) as u32, *body.get(r + 99)?))
+        })
+        .collect::<Option<_>>()?;
+    (out.iter().map(|x| x.0).sum::<u32>() == verts).then_some(out)
+}
+
+/// The materials a holder gives one of its meshes, in order: a wrapper's all belong to its mesh, a group names each
+/// mesh and then its materials.
+pub fn materials(lib: &Library, holder: u64, mesh: u64, mats: &HashSet<u64>) -> Vec<u64> {
+    let Some(b) = lib.small.get(&holder) else { return vec![] };
+    let group = lib.kind(holder) == Some(index::GROUP);
+    let mut out = Vec::new();
+    let mut on = !group;
+    for o in 0..b.len().saturating_sub(7) {
+        let v = u64_at(b, o).unwrap();
+        if group && v == mesh {
+            on = true;
+        } else if group && on && lib.meshes.contains_key(&v) {
+            break;
+        } else if on && mats.contains(&v) {
+            out.push(v);
+        }
+    }
+    out
+}
+
 /// An entity's world matrix (row-vector form: p' = [p, 1] M), or None.
 pub fn matrix_of(body: &[u8]) -> Option<Mat4> {
     let (kind, _, at) = forge::head(body);

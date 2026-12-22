@@ -6,7 +6,7 @@ desktop app and of the [r6-dissect](https://github.com/nicktstewart/r6-dissect) 
 - It reads the game's `.forge` archives read-only and writes a `.glb` (the level) and a `.json` (the
   breakable walls, hatches and objects, with their bounds) per map.
 - It finds the game installed through Ubisoft Connect or Steam.
-- It needs no Oodle DLL and writes no unpacked cache: about 20 s to index the install, then about 3 s per map.
+- It needs no Oodle DLL and writes no unpacked cache: one to two minutes to read the install, then about 6 s per map.
 
 **The levels you build are Ubisoft's geometry. Keep them on your machine. Do not share, publish or
 redistribute them.** This repository and its releases contain no game data. See [NOTICE.md](NOTICE.md).
@@ -56,7 +56,14 @@ A map is named by its display name (`Border`, `"Calypso Casino"`) or its archive
 | up to 120 m                | 2 m          | 3 m                      |
 | farther                    | 5 m          | 8 m                      |
 
-Border goes from 6.1M to 3.1M triangles, and 79 to 61 MB. `--full` writes the old form instead: every
+- **The game's colours.** Each surface has the average colour of its material's texture as a vertex colour, read from
+  the last (1 x 1) mip of the picture (`src/colors.rs`). No textures are written: they would be gigabytes. Pictures
+  that are masks for the shader (pure red, green, blue) are not used; those surfaces are grey. Small flat parts whose
+  picture is mostly holes (dirt, moss, stains) are left out (`decalTriangles` in the `.json`).
+- **Compact.** Positions are 16-bit (`KHR_mesh_quantization`, scaled by each node), indices too, so a merged mesh of
+  more than 65,535 vertices is several nodes of the same name. A level is about 40 to 60 MB.
+
+Border goes from 6.1M to 3.1M triangles. `--full` writes the old form instead: every
 placement is its own node at full detail, and breakables carry their `entity` and `mesh` ids in `extras`.
 
 Node names start with the part:
@@ -115,7 +122,7 @@ bullets how far around the hit fragments break (`fragments`), and how the hole b
 cut by this id (r6-dissect's `cuts`), so the r6replay viewer sizes each cut as the game does. The layout is in
 `src/destruction.rs`.
 
-`asset.extras.r6maps.format` (now 10) changes when the output changes in a way that needs a rebuild.
+`asset.extras.r6maps.format` (now 13) changes when the output changes in a way that needs a rebuild.
 
 To return to the replays' frame (metres, Z up), rotate by +90ﾂｰ about X: the viewer does this.
 

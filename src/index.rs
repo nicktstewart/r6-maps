@@ -18,6 +18,7 @@ pub const ENTITY: u32 = 0x3ADFCF6C;
 pub const WORLD: u32 = 0xB4F9751B;
 pub const MATERIAL: u32 = 0x505A2021;
 pub const TEXTURE: u32 = 0x87CE3D94;
+pub const TEXTURE_MAP: u32 = 0x6072DD91;
 
 /// Builds differ in the type ids of everything but meshes. The constants above are heat3d-r6-maps' (late 2026
 /// builds); these are the same types in Y11S4, found by structure (an entity holds a 4x4 transform at +16, a wrapper
@@ -58,6 +59,7 @@ pub struct Library {
     pub meshes: HashMap<u64, Loc>,
     pub maps: HashMap<String, MapArchive>, // archive key (pvp04_clubhouse) -> its entities
     pub inputs: HashMap<u64, crate::destruction::Input>, // destruction inputs, by the id replays name them with
+    pub colors: HashMap<u64, crate::colors::Look>, // each material's average colour (colors.rs)
 }
 
 /// The archives a level draws on, in name order: the map archives (all of them: maps share models), the mesh
@@ -102,7 +104,7 @@ fn is_shared(n: &str) -> bool {
     n == "datapc64.forge" || (n.starts_with("datapc64_ondemand") && n.ends_with(".forge"))
 }
 
-const KEEP_SMALL: [u32; 4] = [WRAPPER, GROUP, MATERIAL, TEXTURE];
+const KEEP_SMALL: [u32; 5] = [WRAPPER, GROUP, MATERIAL, TEXTURE, TEXTURE_MAP];
 
 impl Library {
     /// Reads every selected archive once (in parallel), decompressing each entry to see what it holds.
@@ -157,7 +159,7 @@ impl Library {
                 part
             })
             .collect();
-        let mut lib = Library { archives: vec![], kinds: HashMap::new(), small: HashMap::new(), meshes: HashMap::new(), maps: HashMap::new(), inputs: HashMap::new() };
+        let mut lib = Library { archives: vec![], kinds: HashMap::new(), small: HashMap::new(), meshes: HashMap::new(), maps: HashMap::new(), inputs: HashMap::new(), colors: HashMap::new() };
         // first archive (in name order) wins, as in heat3d-r6-maps
         for part in parts {
             for (id, k) in part.kinds {
@@ -177,6 +179,12 @@ impl Library {
             }
         }
         lib.archives = archives;
+        // the materials' colours: a level without them is still a level
+        if let Some(game) = paths.first().and_then(|p| p.parent()) {
+            progress("reading the materials' colours");
+            let mats = lib.ids_of(&[MATERIAL]);
+            lib.colors = crate::colors::read(&lib, game, &mats).unwrap_or_default();
+        }
         Ok(lib)
     }
 

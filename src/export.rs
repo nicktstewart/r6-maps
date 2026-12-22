@@ -17,6 +17,7 @@
 //! The .json lists every breakable object with its bounds in the replays' frame: the facts the 2D floor
 //! plans can be checked against without shipping any geometry.
 
+use crate::colors::Rgb;
 use crate::glb::Writer;
 use crate::index::{self, Library};
 use crate::level::{self, Mat4, Placed};
@@ -25,8 +26,14 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::path::Path;
 
-/// The level format version: levels written by an older one should be rebuilt (the viewer level changed in 0.2; 11 leaves out hulls; 12 names trees `foliage`).
-pub const FORMAT: u32 = 12;
+/// The level format version: levels written by an older one should be rebuilt (the viewer level changed in 0.2; 11 leaves out hulls; 12 names trees `foliage`; 13 has the materials' colours, and stores positions and indices in 16 bits).
+pub const FORMAT: u32 = 13;
+/// What a surface without a known colour gets.
+const PLAIN: Rgb = [150, 152, 156];
+/// Decals: at most this thick and this wide (metres), with less than this much of their picture there.
+const DECAL_THIN: f32 = 0.25;
+const DECAL_SIZE: f32 = 8.0;
+const DECAL_ALPHA: u8 = 150;
 pub const PROP_TRIANGLES: usize = 1500;
 pub const PROP_SIZE: f32 = 15.0;
 pub const PROP_BUDGET: usize = 600;
@@ -255,7 +262,7 @@ fn shape_of(lo: [f64; 3], hi: [f64; 3]) -> &'static str {
 
 /// Vertex clustering on a grid grown until the mesh has at most an eighth of its triangles (never under
 /// PROP_BUDGET). Only detailed props come here; floors, walls and breakables keep their exact geometry.
-fn simplify(pos: &[[f32; 3]], tris: &[[u32; 3]]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+fn simplify<const N: usize>(pos: &[[f32; 3]], tris: &[[u32; N]]) -> (Vec<[f32; 3]>, Vec<[u32; N]>) {
     let budget = PROP_BUDGET.max(tris.len() / 8);
     let mut lo = [f32::INFINITY; 3];
     let mut hi = [f32::NEG_INFINITY; 3];
@@ -281,8 +288,9 @@ fn simplify(pos: &[[f32; 3]], tris: &[[u32; 3]]) -> (Vec<[f32; 3]>, Vec<[u32; 3]
 }
 
 /// Vertex clustering on a grid of `cell` (in the mesh's own units) from `lo`: every vertex moves to the mean of its
-/// cell, and triangles that collapse go. None when nothing is left.
-fn cluster(pos: &[[f32; 3]], tris: &[[u32; 3]], lo: [f32; 3], cell: f32) -> Option<(Vec<[f32; 3]>, Vec<[u32; 3]>)> {
+/// cell, and triangles that collapse go. None when nothing is left. A triangle's words after its three corners (the
+/// part of the mesh it belongs to) are carried along.
+fn cluster<const N: usize>(pos: &[[f32; 3]], tris: &[[u32; N]], lo: [f32; 3], cell: f32) -> Option<(Vec<[f32; 3]>, Vec<[u32; N]>)> {
     {
         let mut cells: HashMap<[i64; 3], usize> = HashMap::new();
         let mut sums: Vec<([f32; 3], f32)> = Vec::new();
@@ -302,7 +310,7 @@ fn cluster(pos: &[[f32; 3]], tris: &[[u32; 3]], lo: [f32; 3], cell: f32) -> Opti
             })
             .collect();
         let mut seen = std::collections::HashSet::new();
-        let mut t: Vec<[u32; 3]> = Vec::new();
+        let mut t: Vec<[u32; N]> = Vec::new();
         for tri in tris {
             let a = [inv[tri[0] as usize], inv[tri[1] as usize], inv[tri[2] as usize]];
             if a[0] == a[1] || a[1] == a[2] || a[0] == a[2] {
@@ -311,7 +319,11 @@ fn cluster(pos: &[[f32; 3]], tris: &[[u32; 3]], lo: [f32; 3], cell: f32) -> Opti
             let mut k = a;
             k.sort();
             if seen.insert(k) {
-                t.push(a.map(|x| x as u32));
+                let mut n = *tri;
+                for k in 0..3 {
+                    n[k] = a[k] as u32;
+                }
+                t.push(n);
             }
         }
         if t.is_empty() {
@@ -320,7 +332,7 @@ fn cluster(pos: &[[f32; 3]], tris: &[[u32; 3]], lo: [f32; 3], cell: f32) -> Opti
         let mut remap = vec![u32::MAX; sums.len()];
         let mut p2 = Vec::new();
         for tri in t.iter_mut() {
-            for v in tri.iter_mut() {
+            for v in tri.iter_mut().take(3) {
                 let old = *v as usize;
                 if remap[old] == u32::MAX {
                     remap[old] = p2.len() as u32;
@@ -335,10 +347,11 @@ fn cluster(pos: &[[f32; 3]], tris: &[[u32; 3]], lo: [f32; 3], cell: f32) -> Opti
 }
 
 /// A mesh's triangles split into those facing up (ground) and the rest (structure), each with only its own vertices.
-fn split(pos: &[[f32; 3]], tris: &[[u32; 3]], up: [f32; 3]) -> [(Vec<[f32; 3]>, Vec<[u32; 3]>); 2] {
-    let mut out: [(Vec<[f32; 3]>, Vec<[u32; 3]>); 2] = Default::default();
+fn split(pos: &[[f32; 3]], tris: &[[u32; 4]], up: [f32; 3]) -> [(Vec<[f32; 3]>, Vec<[u32; 4]>); 2] {
+    let mut out: [(Vec<[f32; 3]>, Vec<[u32; 4]>); 2] = Default::default();
     let mut remap = [vec![u32::MAX; pos.len()], vec![u32::MAX; pos.len()]];
-    for t in tris {
+    for q in tris {
+        let t = [q[0], q[1], q[2]];
         let [a, b, c] = t.map(|i| pos[i as usize]);
         let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
         let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
@@ -354,7 +367,7 @@ fn split(pos: &[[f32; 3]], tris: &[[u32; 3]], up: [f32; 3]) -> [(Vec<[f32; 3]>, 
             }
             *r
         });
-        out[k].1.push(tri);
+        out[k].1.push([tri[0], tri[1], tri[2], q[3]]);
     }
     out
 }
@@ -497,7 +510,11 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
     ids.dedup();
     let bodies = lib.read_meshes(&ids);
     let mut meshes: HashMap<u64, (Vec<[f32; 3]>, Vec<[u32; 3]>, [f32; 3], [f32; 3])> = HashMap::new();
+    let mut subs: HashMap<u64, Vec<(u32, u8)>> = HashMap::new();
     for (id, b) in &bodies {
+        if let Some(s) = level::submeshes(b) {
+            subs.insert(*id, s);
+        }
         if let Ok((pos, tris)) = level::decode_mesh(b) {
             if tris.is_empty() {
                 continue;
@@ -845,9 +862,13 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
             [q(&cx, 0.05, centre[0] - 40.0) - CORE_MARGIN, q(&cy, 0.05, centre[1] - 40.0) - CORE_MARGIN],
             [q(&cx, 0.95, centre[0] + 40.0) + CORE_MARGIN, q(&cy, 0.95, centre[1] + 40.0) + CORE_MARGIN],
         ];
-        type Part = (Vec<[f32; 3]>, Vec<[u32; 3]>);
+        type Part = (Vec<[f32; 3]>, Vec<[u32; 4]>);
+        type Chunk = (Vec<[f32; 3]>, Vec<Rgb>, Vec<[u32; 3]>);
+        // the colour of each part of a mesh, by holder and mesh
+        let mut wears: HashMap<(u64, u64), Vec<(Rgb, bool)>> = HashMap::new();
+        let mut decals = 0usize;
         let mut cache: HashMap<(u64, [i32; 3], bool, usize), [Part; 2]> = HashMap::new();
-        let mut chunks: HashMap<(String, i64, i64), Part> = HashMap::new();
+        let mut chunks: HashMap<(String, i64, i64), Chunk> = HashMap::new();
         for (i, it) in items.iter().enumerate() {
             let p = it.p;
             let dx = (core[0][0] - it.hi[0]).max(it.lo[0] - core[1][0]).max(0.0);
@@ -864,6 +885,9 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
             let scale = (0..3).map(|r| (0..3).map(|c| p.matrix[r][c].powi(2)).sum::<f64>().sqrt()).fold(0.0, f64::max).max(1e-6) as f32;
             let vkey = (p.mesh, it.up.map(|v| (v * 1000.0).round() as i32), it.light, tier);
             let parts = cache.entry(vkey).or_insert_with(|| {
+                // each triangle with the part of the mesh it is in: the parts' vertices come one after another
+                let ends: Vec<u32> = subs.get(&p.mesh).map(|s| s.iter().scan(0, |n, x| { *n += x.0; Some(*n) }).collect()).unwrap_or_default();
+                let tris: &Vec<[u32; 4]> = &tris.iter().map(|t| [t[0], t[1], t[2], ends.partition_point(|e| *e <= t[0]) as u32]).collect();
                 let (pos, tris) = if it.plate { (pos.clone(), tris.clone()) } else { cluster(pos, tris, *lo, cell / scale).unwrap_or_default() };
                 let (pos, tris) = if it.light && tris.len() > PROP_BUDGET { simplify(&pos, &tris) } else { (pos, tris) };
                 split(&pos, &tris, it.up)
@@ -873,8 +897,9 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
                 let (sx, sz) = ((it.lo[0] + it.hi[0]) / 2.0, -(it.lo[1] + it.hi[1]) / 2.0);
                 let c = chunks.entry(("plate boards ground".to_string(), (sx / CHUNK).floor() as i64, (sz / CHUNK).floor() as i64)).or_default();
                 let base = c.0.len() as u32;
+                c.1.extend(std::iter::repeat_n([134, 112, 88], bp.len())); // wood
                 c.0.extend(bp);
-                c.1.extend(bt.iter().map(|t| t.map(|i| i + base)));
+                c.2.extend(bt.iter().map(|t| t.map(|i| i + base)));
                 ground_tris += bt.len();
             }
             let kind = if p.group {
@@ -888,6 +913,20 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
             } else {
                 String::new()
             };
+            let i0 = i;
+            let worn = wears.entry((p.via, p.mesh)).or_insert_with(|| {
+                let ms = level::materials(lib, p.via, p.mesh, &mats);
+                // dirt, moss, stains and papers laid on a surface: small, flat, and mostly holes. Drawn whole they
+                // would be patches of another colour
+                let (lo, hi) = (meshes[&p.mesh].2, meshes[&p.mesh].3);
+                let e = [0, 1, 2].map(|k| (hi[k] - lo[k]) * scale);
+                let flat = e.iter().copied().fold(f32::MAX, f32::min) < DECAL_THIN && e.iter().copied().fold(0.0, f32::max) < DECAL_SIZE;
+                let of = |i: usize| ms.get(i).and_then(|m| lib.colors.get(m)).map(|l| (l.rgb, flat && !p.group && !trees[i0] && l.alpha < DECAL_ALPHA)).unwrap_or((PLAIN, false));
+                match subs.get(&p.mesh) {
+                    Some(s) => s.iter().map(|x| of(x.1 as usize)).collect(),
+                    None => vec![of(0)],
+                }
+            });
             let m = mul(&C, &transpose(&p.matrix));
             for (k, (vp, vt)) in parts.iter().enumerate() {
                 if vt.is_empty() {
@@ -900,9 +939,23 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
                 let (sx, sz) = ((it.lo[0] + it.hi[0]) / 2.0, -(it.lo[1] + it.hi[1]) / 2.0);
                 let key = (format!("{kind}{}", if k == 0 { "ground" } else { "structure" }), (sx / CHUNK).floor() as i64, (sz / CHUNK).floor() as i64);
                 let c = chunks.entry(key).or_default();
-                let base = c.0.len() as u32;
-                c.0.extend(world);
-                c.1.extend(vt.iter().map(|t| t.map(|i| i + base)));
+                // a corner shared by two colours is written once for each
+                let mut at: HashMap<(u32, Rgb), u32> = HashMap::with_capacity(world.len());
+                for t in vt {
+                    let (color, decal) = worn.get(t[3] as usize).or(worn.first()).copied().unwrap_or((PLAIN, false));
+                    if decal {
+                        decals += 1;
+                        continue;
+                    }
+                    let tri = [0, 1, 2].map(|j| {
+                        *at.entry((t[j], color)).or_insert_with(|| {
+                            c.0.push(world[t[j] as usize]);
+                            c.1.push(color);
+                            c.0.len() as u32 - 1
+                        })
+                    });
+                    c.2.push(tri);
+                }
                 if std::env::var("R6MAPS_STATS").is_ok() {
                     eprintln!("STAT {tier} {} {} {:.1} {} {}", vt.len(), p.mesh, size, it.light, kind.trim());
                 }
@@ -915,15 +968,12 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
         }
         let mut keys: Vec<_> = chunks.keys().cloned().collect();
         keys.sort();
-        const I: Mat4 = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]];
         for k in keys {
-            let (pos, tris) = &chunks[&k];
-            let acc = w.positions(pos);
-            let name = format!("{} #{},{}", k.0, k.1, k.2);
-            let mesh = w.mesh(&name, acc, tris);
-            w.node(&name, mesh, &I, None);
+            let (pos, colors, tris) = &chunks[&k];
+            w.colored(&format!("{} #{},{}", k.0, k.1, k.2), pos, colors, tris);
         }
         variants_len = cache.len();
+        *counts.entry("decals").or_default() += decals;
     }
     let mut variants: HashMap<(u64, [i32; 3], bool), Variant> = HashMap::new();
     for (i, it) in items.iter().enumerate().filter(|_| !light) {
@@ -1009,7 +1059,7 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
         "frame": "replay frame (metres, z up); the .glb is glTF Y-up: (x, y, z) written as (x, z, -y)",
         "converter": {"name": "r6-maps", "version": env!("CARGO_PKG_VERSION"), "format": FORMAT},
         "placements": items.len(), "uniqueMeshes": variants.len().max(variants_len), "droppedSmall": dropped, "nodes": if light { "merged chunks" } else { "one per placement" }, "groundTriangles": ground_tris, "structureTriangles": structure_tris,
-        "skippedFar": counts.get("skipped_far").copied().unwrap_or(0), "skippedBroken": counts.get("skipped_broken").copied().unwrap_or(0), "skippedUntextured": counts.get("skipped_untextured").copied().unwrap_or(0), "skippedHulls": counts.get("skipped_hulls").copied().unwrap_or(0), "trees": counts.get("trees").copied().unwrap_or(0),
+        "skippedFar": counts.get("skipped_far").copied().unwrap_or(0), "skippedBroken": counts.get("skipped_broken").copied().unwrap_or(0), "skippedUntextured": counts.get("skipped_untextured").copied().unwrap_or(0), "skippedHulls": counts.get("skipped_hulls").copied().unwrap_or(0), "decalTriangles": counts.get("decals").copied().unwrap_or(0), "trees": counts.get("trees").copied().unwrap_or(0),
         "bytes": bytes, "seconds": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
         "breakables": list,
     });

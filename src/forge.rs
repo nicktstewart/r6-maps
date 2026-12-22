@@ -18,7 +18,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 pub const MAGIC: &[u8] = b"scimitar\0";
-const BLOCK: [u8; 8] = [0x37, 0xaa, 0xfb, 0x57, 0x99, 0xfa, 0x15, 0x10];
+pub const BLOCK: [u8; 8] = [0x37, 0xaa, 0xfb, 0x57, 0x99, 0xfa, 0x15, 0x10];
 const PAGE: usize = 0x1000;
 const MAX_CHUNKS: u32 = 1 << 18;
 
@@ -116,7 +116,7 @@ pub fn read_block(d: &[u8], at: usize) -> Result<Block> {
     Ok(Block { end: p, chunks })
 }
 
-fn chunk_bytes(d: &[u8], c: &Chunk) -> Result<Vec<u8>> {
+pub fn chunk_bytes(d: &[u8], c: &Chunk) -> Result<Vec<u8>> {
     let src = d.get(c.start..c.start + c.packed as usize).ok_or_else(|| anyhow!("chunk past the file"))?;
     if c.stored() { Ok(src.to_vec()) } else { decompress(src, c.size as usize) }
 }
@@ -187,6 +187,28 @@ impl Forge {
         }
         let version = u32_at(&data, 9).unwrap_or(0);
         Ok(Forge { path: path.to_path_buf(), data, version })
+    }
+
+    /// Every entry that holds one resource, by reading its header block only: `(id, its data block)`. Texture archives
+    /// are such entries end to end, and their sizes carry a flag in the top bits, so `entries` cannot read them.
+    pub fn each_single(&self, mut f: impl FnMut(u64, &Block)) {
+        let d = &self.data[..];
+        let mut at = PAGE;
+        while at < d.len() {
+            let next = (|| {
+                let h = read_block(d, at).ok()?;
+                if h.size() != 32 {
+                    return None;
+                }
+                let raw = chunk_bytes(d, h.chunks.first()?).ok()?;
+                let b = read_block(d, h.end).ok()?;
+                if u32_at(&raw, 0)? == 1 {
+                    f(u64_at(&raw, 4)?, &b);
+                }
+                Some(b.end.div_ceil(PAGE) * PAGE)
+            })();
+            at = next.unwrap_or(0).max(at + PAGE);
+        }
     }
 
     /// Every entry, in file order, found by its header block on a 4 KB boundary.
