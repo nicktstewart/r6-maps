@@ -30,7 +30,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 /// The level format version: levels written by an older one should be rebuilt (the viewer level changed in 0.2; 11 leaves out hulls; 12 names trees `foliage`; 13 has the materials' colours, and stores positions and indices in 16 bits; 14 has soft walls' plaster: its height and ids; 15 has the game's pictures; 16 draws the game's own floors, ceilings and low walls, and each object's own materials; 17 has the furniture the game stores in pieces, and leaves out decals).
-pub const FORMAT: u32 = 17;
+pub const FORMAT: u32 = 18;
 /// What a surface without a known colour gets.
 const PLAIN: Rgb = [150, 152, 156];
 /// Objectives, by the models that draw them: a bomb (two for each of a map's sites) and Secure Area's container (one).
@@ -260,6 +260,19 @@ pub(crate) fn cluster<const N: usize>(pos: &[[f32; 3]], tris: &[[u32; N]], lo: [
     }
 }
 
+/// A mesh clustered no coarser than its triangles call for: on cells from `fine` up to `cell`, doubling until at most
+/// `budget` triangles are left.
+fn finest<const N: usize>(pos: &[[f32; 3]], tris: &[[u32; N]], lo: [f32; 3], cell: f32, fine: f32, budget: usize) -> Option<(Vec<[f32; 3]>, Vec<[u32; N]>)> {
+    let mut c = fine;
+    while c < cell {
+        if let Some(t) = cluster(pos, tris, lo, c).filter(|t| t.1.len() <= budget) {
+            return Some(t);
+        }
+        c *= 2.0;
+    }
+    cluster(pos, tris, lo, cell)
+}
+
 /// A mesh's triangles split into those facing up (ground) and the rest (structure), each with only its own vertices.
 fn split<const N: usize>(pos: &[[f32; 3]], tris: &[[u32; N]], up: [f32; 3]) -> [(Vec<[f32; 3]>, Vec<[u32; N]>); 2] {
     let mut out: [(Vec<[f32; 3]>, Vec<[u32; N]>); 2] = Default::default();
@@ -293,6 +306,17 @@ fn split<const N: usize>(pos: &[[f32; 3]], tris: &[[u32; N]], up: [f32; 3]) -> [
 /// In the building, 2 cm cells keep walls, floors and furniture edges as they are and only coarsen small curved detail; clutter
 /// under 40 cm (bottles, cables, debris) goes.
 const TIERS: [(f64, f32, f64); 4] = [(0.0, 0.02, 0.4), (35.0, 1.0, 1.0), (120.0, 2.0, 3.0), (f64::INFINITY, 5.0, 8.0)];
+/// Outside the building, pieces at least this large (metres) keep finer cells than their tier's, from `FINE` up, as long
+/// as they have at most `GROUND_DENSITY` triangles for each square metre they lie on. On cells of a metre edges move
+/// inwards by up to that much: lawns and roads that meet edge to edge came apart (a dark gap round Coastline's car park)
+/// and got stepped outlines. Most ground has few triangles, so this adds 1 to 2 % to a level.
+const GROUND_SIZE: f64 = 6.0;
+const FINE: f32 = 0.05;
+const GROUND_DENSITY: f32 = 2.0;
+/// Lower pieces than this are kerbs, steps and paving that close the gap between two of those, under a metre wide: they
+/// need cells of `KERB` not to vanish.
+const KERB_HEIGHT: f64 = 0.6;
+const KERB: f32 = 0.25;
 /// How far around the breakable walls and hatches the building's full detail reaches.
 const CORE_MARGIN: f64 = 15.0;
 /// A hull the game does not draw: its faces' median edge is at least this long (metres), it reaches this far over
@@ -987,7 +1011,16 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
                 // each triangle with the part of the mesh it is in: the parts' vertices come one after another
                 let ends: Vec<u32> = subs.get(&p.mesh).map(|s| s.iter().scan(0, |n, x| { *n += x.0; Some(*n) }).collect()).unwrap_or_default();
                 let tris: &Vec<[u32; 7]> = &tris.iter().map(|t| [t[0], t[1], t[2], ends.partition_point(|e| *e <= t[0]) as u32, t[0], t[1], t[2]]).collect();
-                let (pos, tris) = if it.plate { (pos.clone(), tris.clone()) } else { cluster(pos, tris, *lo, cell / scale).unwrap_or_default() };
+                let (pos, tris) = if it.plate {
+                    (pos.clone(), tris.clone())
+                } else if tier > 0 && !trees[i] && !p.group && size >= GROUND_SIZE {
+                    let area = ((it.hi[0] - it.lo[0]) * (it.hi[1] - it.lo[1])) as f32;
+                    finest(pos, tris, *lo, cell / scale, FINE / scale, (area * GROUND_DENSITY) as usize).unwrap_or_default()
+                } else if tier > 0 && !trees[i] && !p.group && it.hi[2] - it.lo[2] < KERB_HEIGHT {
+                    cluster(pos, tris, *lo, cell.min(KERB) / scale).unwrap_or_default()
+                } else {
+                    cluster(pos, tris, *lo, cell / scale).unwrap_or_default()
+                };
                 let (pos, tris) = if it.light && tris.len() > PROP_BUDGET { simplify(&pos, &tris) } else { (pos, tris) };
                 split(&pos, &tris, it.up)
             });

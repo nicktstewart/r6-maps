@@ -13,6 +13,7 @@
 use crate::forge::{self, Chunk, Forge, u32_at, u64_at};
 use crate::index::{self, Library};
 use crate::level;
+use crate::skins;
 use anyhow::Result;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -85,6 +86,11 @@ fn is_mask(c: Rgb) -> bool {
     *hi > 200 && *hi - *lo > 170
 }
 
+/// Overlays hold masks too, some a little darker (Coastline's car park: 12, 194, 61, a neon green patch on the asphalt).
+fn is_overlay_mask(c: Rgb) -> bool {
+    c.iter().max().unwrap() - c.iter().min().unwrap() > 170
+}
+
 /// Where a picture's data is: its archive and blocks.
 pub type Pixels = HashMap<u64, (PathBuf, Vec<Chunk>)>;
 
@@ -132,7 +138,7 @@ pub fn read(lib: &Library, game: &Path, materials: &HashSet<u64>) -> Result<(Has
             out
         })
         .collect();
-    let looks = of.iter().filter_map(|(m, s)| Some((*m, decode(&found.get(&s.pixels)?.0, s.bytes % 16 == 0).filter(|c| !is_mask(c.rgb))?))).collect();
+    let looks = of.iter().filter_map(|(m, s)| Some((*m, decode(&found.get(&s.pixels)?.0, s.bytes % 16 == 0).filter(|c| !is_mask(c.rgb) && !(is_overlay_mask(c.rgb) && skins::kind(lib, *m) == skins::Kind::Decal))?))).collect();
     Ok((looks, found.into_iter().map(|(id, (_, at))| (id, at)).collect()))
 }
 

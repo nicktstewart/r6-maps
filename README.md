@@ -57,6 +57,12 @@ A map is named by its display name (`Border`, `"Calypso Casino"`) or its archive
 | up to 120 m                | 2 m          | 3 m                      |
 | farther                    | 5 m          | 8 m                      |
 
+From format 18 these cells are finer outside the building where it costs little: a piece at least 6 m large is clustered
+to the finest cells, from 5 cm up, that leave it at most 2 triangles for each square metre it lies on, and a piece under
+60 cm high (kerbs, steps, paving) to 25 cm. On cells of a metre lawns, kerbs and roads that meet edge to edge came
+apart, and dark gaps and stepped outlines showed between them. Overlays whose picture is a mask (one pure colour that
+the shader tints) are left out; one lay neon green over Coastline's car park.
+
 - **The game's own surfaces.** Every material used on the map brings its picture, 256 pixels a side, and every object the
   paint the game puts on that material (most walls share a few grey pictures and get their colour from paint). The
   pictures are one block of BC1 data, all of them level by level (256 to 1 pixels), in the buffer view that
@@ -150,7 +156,7 @@ bullets how far around the hit fragments break (`fragments`), and how the hole b
 cut by this id (r6-dissect's `cuts`), so the r6replay viewer sizes each cut as the game does. The layout is in
 `src/destruction.rs`.
 
-`asset.extras.r6maps.format` (now 16) changes when the output changes in a way that needs a rebuild.
+`asset.extras.r6maps.format` (now 18) changes when the output changes in a way that needs a rebuild.
 
 To return to the replays' frame (metres, Z up), rotate by +90ﾂｰ about X: the viewer does this.
 
