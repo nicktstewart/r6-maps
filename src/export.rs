@@ -21,13 +21,14 @@ use crate::colors::Rgb;
 use crate::glb::Writer;
 use crate::index::{self, Library};
 use crate::level::{self, Mat4, Placed};
+use crate::plaster;
 use anyhow::Result;
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::Path;
 
-/// The level format version: levels written by an older one should be rebuilt (the viewer level changed in 0.2; 11 leaves out hulls; 12 names trees `foliage`; 13 has the materials' colours, and stores positions and indices in 16 bits).
-pub const FORMAT: u32 = 13;
+/// The level format version: levels written by an older one should be rebuilt (the viewer level changed in 0.2; 11 leaves out hulls; 12 names trees `foliage`; 13 has the materials' colours, and stores positions and indices in 16 bits; 14 has soft walls' plaster: its height and ids).
+pub const FORMAT: u32 = 14;
 /// What a surface without a known colour gets.
 const PLAIN: Rgb = [150, 152, 156];
 /// Decals: at most this thick and this wide (metres), with less than this much of their picture there.
@@ -1044,7 +1045,27 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
     // the viewer sizes reinforcements to the wall panel they sit on, so the panels' bounds travel with the level
     // (with their ids, which replays use for the objects their cuts land on; furniture and decor ids are listed so
     // the viewer can leave their cuts out)
-    let panels: Vec<_> = list.iter().filter(|b| b["shape"] != "object" && b["shape"] != "stairs").map(|b| json!({"entity": b["entity"], "shape": b["shape"], "min": b["min"], "max": b["max"]})).collect();
+    let faces = plaster::faces(lib, key);
+    let panels: Vec<_> = list.iter().filter(|b| b["shape"] != "object" && b["shape"] != "stairs").map(|b| {
+        let mut p = json!({"entity": b["entity"], "shape": b["shape"], "min": b["min"], "max": b["max"]});
+        // a soft wall's plaster: its faces' ids (the objects the replays' cuts name) and how far up and down it goes
+        let at = |k: &str| [0, 1, 2].map(|i| b[k][i].as_f64().unwrap_or(0.0));
+        let own = if b["shape"] == "wall" { plaster::of_panel(&faces, at("min"), at("max")) } else { vec![] };
+        if !own.is_empty() {
+            let r = |v: f64| (v * 1000.0).round() / 1000.0;
+            p["faces"] = json!(own.iter().map(|f| f.entity.to_string()).collect::<Vec<_>>());
+            p["plaster"] = json!([r(own.iter().map(|f| f.lo[2]).fold(f64::INFINITY, f64::min)), r(own.iter().map(|f| f.hi[2]).fold(f64::NEG_INFINITY, f64::max))]);
+        }
+        p
+    }).collect();
+    if std::env::var("R6MAPS_STATS").is_ok() {
+        let walls = panels.iter().filter(|p| p["shape"] == "wall").count();
+        let with: Vec<_> = panels.iter().filter(|p| p["faces"].is_array()).collect();
+        let tall = with.iter().filter(|p| p["plaster"][1].as_f64() > p["max"][2].as_f64().map(|v| v + 0.05)).count();
+        let used: std::collections::HashSet<&str> = with.iter().flat_map(|p| p["faces"].as_array().unwrap()).filter_map(|v| v.as_str()).collect();
+        let upright = faces.iter().filter(|f| f.axis().is_some()).count();
+        eprintln!("PLASTER {name}: {walls} walls, {} with plaster, {tall} taller than their panel; {} of {upright} upright faces used", with.len(), used.len());
+    }
     let objects: Vec<_> = list.iter().filter(|b| b["shape"] == "object" || b["shape"] == "stairs").map(|b| b["entity"].clone()).collect();
     // and the game's destruction inputs, so the viewer can size each cut of the replay as the game does
     let mut inputs: Vec<_> = lib.inputs.iter().collect();

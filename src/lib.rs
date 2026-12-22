@@ -13,3 +13,4 @@ pub mod glb;
 pub mod index;
 pub mod install;
 pub mod level;
+pub mod plaster;

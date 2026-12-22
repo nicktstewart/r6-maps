@@ -114,6 +114,10 @@ their studs and joists. The bounds of every wall, floor and glass panel are in t
 `asset.extras.r6maps.panels` (`entity`, `shape`, `min`, `max`, in the replays' frame), so a viewer can draw their
 faces; `objects` lists the ids of breakable furniture and decor.
 
+A soft wall's plaster is often taller than its panel of studs (3.5 to 4 m over 3 m, up to the ceiling). From format 14
+a wall panel also has `plaster` (its lowest and highest point) and `faces` (the ids of its plaster faces, which replays
+name as the objects that shots cut); see `src/plaster.rs`.
+
 `asset.extras.r6maps.inputs` holds the game's destruction inputs by id: what a bullet, pellet, grenade or charge
 breaks with (`strength` on three axes), its size (`radius`, or a `box` of half sizes with an `offset` from the cut,
 both along the cut's axes), a second, outer shape that is not understood yet (`outerBox`, `outerRadius`), for
