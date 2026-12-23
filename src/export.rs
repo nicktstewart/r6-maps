@@ -12,7 +12,7 @@
 //! - `breakable:<shape>`, each with the entity's id in `extras.entity` (the level-object id the replays use):
 //!   `wall` (soft walls), `railing` (banisters), `hatch`, `floor` (larger breakable floors), `window` (glass),
 //!   `decor` (paintings, posters, mirrors and screens hung on walls), `stairs` (breakable stair treads) and
-//!   `object` (furniture, props, barricades).
+//!   `object` (furniture, props, barricades); `object:<entity>` is a gas pipe or fire extinguisher, a part of its own.
 //!
 //! The .json lists every breakable object with its bounds in the replays' frame: the facts the 2D floor
 //! plans can be checked against without shipping any geometry.
@@ -29,8 +29,8 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::path::Path;
 
-/// The level format version: levels written by an older one should be rebuilt (the viewer level changed in 0.2; 11 leaves out hulls; 12 names trees `foliage`; 13 has the materials' colours, and stores positions and indices in 16 bits; 14 has soft walls' plaster: its height and ids; 15 has the game's pictures; 16 draws the game's own floors, ceilings and low walls, and each object's own materials; 17 has the furniture the game stores in pieces, and leaves out decals; 18 keeps the edges of the ground outside the building).
-pub const FORMAT: u32 = 18;
+/// The level format version: levels written by an older one should be rebuilt (the viewer level changed in 0.2; 11 leaves out hulls; 12 names trees `foliage`; 13 has the materials' colours, and stores positions and indices in 16 bits; 14 has soft walls' plaster: its height and ids; 15 has the game's pictures; 16 draws the game's own floors, ceilings and low walls, and each object's own materials; 17 has the furniture the game stores in pieces, and leaves out decals; 18 keeps the edges of the ground outside the building; 19 has gas pipes and fire extinguishers whole, each a part of its own).
+pub const FORMAT: u32 = 19;
 /// What a surface without a known colour gets.
 const PLAIN: Rgb = [150, 152, 156];
 /// Objectives, by the models that draw them: a bomb (two for each of a map's sites) and Secure Area's container (one).
@@ -38,6 +38,14 @@ pub const BOMB: u64 = 0x43BDB880;
 const CONTAINER: u64 = 0xD400732E;
 /// The group of every hatch.
 const HATCH: u64 = 0x7ae5c60;
+/// What bursts in a round, the same two models on every map: gas pipes and fire extinguishers. Each is a part of its own,
+/// `breakable:object:<entity>`, so that a viewer can take it away when the replay says it went.
+const GAS_PIPE: u64 = 0x60F0FAC86A;
+const EXTINGUISHER: u64 = 0x5FFF471C58;
+/// What is left of a gas pipe: its pieces up to this height (metres).
+const PIPE_STUB: f32 = 0.31;
+/// The pieces leave a hole at 1.2 to 1.6 m, which a plain pipe inside them closes: how wide (radius) and how high it is.
+const PIPE_CORE: (f32, f32) = (0.092, 1.9);
 /// Overlays with less of their picture there than this are not drawn as one colour.
 const DECAL_ALPHA: u8 = 150;
 pub const PROP_TRIANGLES: usize = 1500;
@@ -985,6 +993,7 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
         type Part = (Vec<[f32; 3]>, Vec<[u32; 7]>);
         let mut kinds: HashMap<u64, skins::Kind> = HashMap::new();
         let mut looses: HashMap<u64, bool> = HashMap::new();
+        let mut cored: std::collections::HashSet<u64> = Default::default();
         let mut unseen: HashMap<u64, (usize, f64)> = HashMap::new();
         let mut hidden = 0usize;
         let mut decals = 0usize;
@@ -999,6 +1008,9 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
             let tier = if d <= 0.0 { 0 } else { TIERS.iter().position(|t| d <= t.0).unwrap_or(3) };
             let (_, cell, min_size) = TIERS[tier];
             let size = (0..3).map(|k| (it.hi[k] - it.lo[k]).powi(2)).sum::<f64>().sqrt();
+            // (a gas pipe is stored as the 19 pieces it breaks into, of 5 to 70 cm: all are drawn)
+            let bursts = matches!(p.via, EXTINGUISHER | GAS_PIPE);
+            let min_size = if bursts && tier == 0 { 0.0 } else { min_size };
             // the untextured plates under floors: the game's own floors are drawn instead
             if size < min_size || it.plate {
                 dropped += 1;
@@ -1024,7 +1036,10 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
                 let (pos, tris) = if it.light && tris.len() > PROP_BUDGET { simplify(&pos, &tris) } else { (pos, tris) };
                 split(&pos, &tris, it.up)
             });
-            let kind = if p.group {
+            let bursts = bursts && (p.via != GAS_PIPE || meshes[&p.mesh].3[2] > PIPE_STUB);
+            let kind = if bursts {
+                format!("breakable:object:{} ", p.entity)
+            } else if p.group {
                 format!("breakable:{} ", shapes[&p.entity])
             } else if stuck[i] {
                 "decor ".to_string()
@@ -1082,6 +1097,23 @@ pub fn build(lib: &Library, key: &str, out: &Path, light: bool) -> Result<serde_
             };
             let (uv, fade) = (&uvs[&p.mesh], &fades[&p.mesh]);
             let m = mul(&C, &transpose(&p.matrix));
+            if let (true, Some((skin, _))) = (bursts && p.via == GAS_PIPE && tier == 0, worn.first().copied().flatten()) {
+                if cored.insert(p.entity) {
+                    let square = ((((it.lo[0] + it.hi[0]) / 2.0) / CHUNK).floor() as i64, ((-(it.lo[1] + it.hi[1]) / 2.0) / CHUNK).floor() as i64);
+                    let c = chunks.entry((format!("{kind}structure"), square.0, square.1)).or_default();
+                    let at = |i: u32, z: f32| {
+                        let a = i as f32 * std::f32::consts::PI / 6.0;
+                        let v = [PIPE_CORE.0 * a.cos(), PIPE_CORE.0 * a.sin(), z];
+                        [0, 1, 2].map(|r| (m[r][0] * v[0] as f64 + m[r][1] * v[1] as f64 + m[r][2] * v[2] as f64 + m[r][3]) as f32)
+                    };
+                    for i in 0..12 {
+                        let b = c.0.len() as u32;
+                        c.0.extend([at(i, PIPE_STUB), at(i + 1, PIPE_STUB), at(i + 1, PIPE_CORE.1), at(i, PIPE_CORE.1)]);
+                        c.1.extend([Wear::at(&skin, [0; 2], 255); 4]);
+                        c.2.extend([[b, b + 1, b + 2], [b, b + 2, b + 3]]);
+                    }
+                }
+            }
             for (k, (vp, vt)) in parts.iter().enumerate() {
                 if vt.is_empty() {
                     continue;

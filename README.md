@@ -127,6 +127,10 @@ and what stands on it). From format 17 r6-maps places their parts too. What ever
 once: Secure Area's containers are left out, and `asset.extras.r6maps.bombs` lists where the bombs stand (x, y, z and
 heading in radians), two for each site.
 
+From format 19 every gas pipe and fire extinguisher (one model of each on all maps) is a part of its own,
+`breakable:object:<entity>`, with all its small pieces. Replays name the entity when it bursts (r6-dissect's `mapStates`,
+state 0), so a viewer can take the part away then. A pipe's lowest 30 cm, which stay, are ordinary furniture.
+
 `Gadgets.glb` has one node for each model, in colours without pictures, in the object's own frame. Its
 `asset.extras.items` gives the node of each item id, which is the `asset` a replay names; `00000000` is the bomb.
 
@@ -156,7 +160,7 @@ bullets how far around the hit fragments break (`fragments`), and how the hole b
 cut by this id (r6-dissect's `cuts`), so the r6replay viewer sizes each cut as the game does. The layout is in
 `src/destruction.rs`.
 
-`asset.extras.r6maps.format` (now 18) changes when the output changes in a way that needs a rebuild.
+`asset.extras.r6maps.format` (now 19) changes when the output changes in a way that needs a rebuild.
 
 To return to the replays' frame (metres, Z up), rotate by +90ﾂｰ about X: the viewer does this.
 
